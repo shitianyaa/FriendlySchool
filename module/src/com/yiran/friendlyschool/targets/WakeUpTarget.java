@@ -17,11 +17,27 @@ import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.Bundle;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ImageView;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.Serializable;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * WakeUp课程表 (com.suda.yzune.wakeupschedule) 净化模块。
@@ -261,6 +277,25 @@ public class WakeUpTarget extends SchoolTargetBase {
     private static final String FS_KEY_DARK = "dark_model_fs_local";
     private static final String FS_KEY_SIMPLE = "simple_model_fs_local";
 
+    /** V6/V7 皮肤缓存持久化目录及资源/类锚点（见 installSkinPersistenceHooks）。 */
+    private static final String FS_SKINS_DIR = "fs_skins";
+    private static final String TMP_FILE_SUFFIX = ".tmp";
+    private static final String PATH_CACHE_GLIDE = "/cache/glide/";
+    private static final String PATH_CACHE_IMAGE_DISK = "/cache/image_manager_disk_cache/";
+    private static final String CLS_SKIN_BEAN = APP + "bean.SkinBean";
+    private static final String CLS_TABLE_CONFIG = APP + "bean.TableConfig";
+    private static final String CLS_SCHEDULE_FRAGMENT = APP + "schedule.ScheduleFragment";
+    private static final String CLS_SCHEDULE_BG_TARGET_HINT = APP + "schedule.ScheduleFragment$OooOO0O";
+    private static final String CLS_GLIDE_CUSTOM_TARGET = "com.bumptech.glide.request.target.CustomTarget";
+    private static final String METHOD_SET_BG_LOCAL = "setBackgroundLocalPath";
+    private static final String METHOD_SET_BACKGROUND = "setBackground";
+    private static final String METHOD_GET_BACKGROUND = "getBackground";
+    private static final String METHOD_ON_LOAD_FAILED = "onLoadFailed";
+    private static final String RES_ID_MAIN_ROOT = "main_activity_root_view";
+    private static final String RES_ID_SCHEDULE_BG = "scheduleBackground";
+    private static final String RES_DRAWABLE_DEFAULT_BG = "main_gradient_background";
+    private static final int SKIN_COPY_BUFFER_SIZE = 8192;
+
     /**
      * 保留清单——写在这里是为了让“别拦什么”变成可审查的代码，而不是注释里的口头承诺。
      * 小组件设置、学校/年级设置、协议与政策页、权限中心都是课表流程的一部分。
@@ -381,14 +416,13 @@ public class WakeUpTarget extends SchoolTargetBase {
 
     // ------------------------------------------------------- 广告门禁（E1-E3）
 
-    /** 原来只从 attach 进来一次；合并后 attach/onCreate 两条路径都会回调，这里补幂等。 */
-    private volatile boolean appHooksInstalled = false;
+    /** 原来只从 attach 进来一次；合并后 attach/onCreate 两条路径都会回调，这里用原子标记保证幂等。 */
+    private final AtomicBoolean appHooksInstalled = new AtomicBoolean(false);
 
     private void installAppHooks(ClassLoader cl) {
-        if (appHooksInstalled) {
+        if (!appHooksInstalled.compareAndSet(false, true)) {
             return;
         }
-        appHooksInstalled = true;
         // E1 开屏广告：SplashActivity 检查 !OooO0OO() 时走它自带的 "not showAd,jumpMainPage" 分支。
         hookFalse(cl, APP + "aaa.utils.OooOOOO", "OooO0OO", "开屏广告");
 
@@ -419,9 +453,10 @@ public class WakeUpTarget extends SchoolTargetBase {
             installPromptSuppressor(cl);
         }
 
-        // V组：本地解锁外观功能（夜间/简洁/皮肤）
+        // V组：本地解锁外观功能（夜间/简洁/皮肤）及主题缓存持久/灰底兜底
         if (UNLOCK_APPEARANCE) {
             installAppearanceUnlock(cl);
+            installSkinPersistenceHooks(cl);
         }
 
         // L6/L9 顶栏图标：资源 id + 生命周期收口 + 访问器兜底 + 礼包加载器签名发现
@@ -1438,6 +1473,359 @@ public class WakeUpTarget extends SchoolTargetBase {
 
     /** 只在成功取得后赋值；失败保持 null 以便下次重试。 */
     private volatile android.content.SharedPreferences localPrefs;
+
+    // -------------------------------- V6/V7：会员主题缓存持久化与加载失败灰底兜底
+
+    /**
+     * 修复开启 V1 会员解锁后“隔很久启动画面发暗灰（并非深色模式）”的根因：
+     * 1) V6：应用皮肤与读取 TableConfig 时，将 Glide 临时目录（/cache/glide/ 等）内的壁纸文件
+     *    原子复制到 App 持久目录 files/fs_skins/ 并写回配置，避免系统清理缓存导致路径失效；
+     * 2) V7：按框架基类 Glide CustomTarget 动态发现 ScheduleFragment 的背景加载目标，
+     *    在非深色模式下拦截其 onLoadFailed 写死 -7829368 (#888888) 灰块的逻辑，
+     *    改为恢复官方浅色默认背景 main_gradient_background（兜底纯白）。
+     */
+    private void installSkinPersistenceHooks(ClassLoader cl) {
+        if (cl == null) {
+            logOnce("V6/V7 未安装：ClassLoader 为空");
+            return;
+        }
+        hookSkinPathSetter(cl, CLS_SKIN_BEAN, METHOD_SET_BG_LOCAL,
+                "V6 SkinBean 缓存路径持久化");
+        hookSkinPathSetter(cl, CLS_TABLE_CONFIG, METHOD_SET_BACKGROUND,
+                "V6 TableConfig 背景写入持久化");
+        hookTableConfigGetBackground(cl);
+        hookScheduleBgLoadFailed(cl);
+    }
+
+    private void hookSkinPathSetter(ClassLoader cl, String className, String methodName,
+            final String label) {
+        try {
+            Class<?> targetCls = Xp.findClass(className, cl);
+            java.lang.reflect.Method m = Xp.findMethod(targetCls, methodName, String.class);
+            if (m == null) {
+                throw new NoSuchMethodException(className + "#" + methodName + "(String)");
+            }
+            Xp.hook(m, chain -> {
+                Object arg0 = chain.getArg(0);
+                if (arg0 instanceof String) {
+                    String raw = (String) arg0;
+                    if (isCacheSkinPath(raw)) {
+                        String persisted = persistCacheSkinFile(raw, appFilesDir());
+                        if (!raw.equals(persisted)) {
+                            logOnce("V6 hit: " + label + " -> " + persisted);
+                            return chain.proceed(new Object[] { persisted });
+                        }
+                    }
+                }
+                return chain.proceed();
+            });
+            log("hook installed: " + label);
+        } catch (Throwable t) {
+            log(label + " hook FAILED: " + t);
+        }
+    }
+
+    private void hookTableConfigGetBackground(ClassLoader cl) {
+        try {
+            Class<?> tcCls = Xp.findClass(CLS_TABLE_CONFIG, cl);
+            java.lang.reflect.Method m = Xp.findMethod(tcCls, METHOD_GET_BACKGROUND);
+            if (m == null) {
+                throw new NoSuchMethodException(CLS_TABLE_CONFIG + "#" + METHOD_GET_BACKGROUND + "()");
+            }
+            Xp.hook(m, chain -> {
+                Object res = chain.proceed();
+                if (!(res instanceof String)) {
+                    return res;
+                }
+                String bg = (String) res;
+                if (!isCacheSkinPath(bg)) {
+                    return bg;
+                }
+                String healed = persistCacheSkinFile(bg, appFilesDir());
+                if (!bg.equals(healed)) {
+                    Object self = chain.getThisObject();
+                    if (self != null) {
+                        try {
+                            Xp.callMethod(self, METHOD_SET_BACKGROUND, healed);
+                        } catch (Throwable t) {
+                            logOnce("V6 写回持久背景失败: " + t);
+                        }
+                    }
+                    logOnce("V6 hit: 历史主题缓存已迁移 -> " + healed);
+                }
+                return healed;
+            });
+            log("hook installed: V6 TableConfig#getBackground 缓存自愈");
+        } catch (Throwable t) {
+            log("V6 TableConfig#getBackground hook FAILED: " + t);
+        }
+    }
+
+    private void hookScheduleBgLoadFailed(ClassLoader cl) {
+        try {
+            final Class<?> fragCls = Xp.findClass(CLS_SCHEDULE_FRAGMENT, cl);
+            Class<?> customTargetCls = Xp.findClass(CLS_GLIDE_CUSTOM_TARGET, cl);
+            Class<?> hintCls = Xp.findClassIfExists(CLS_SCHEDULE_BG_TARGET_HINT, cl);
+            List<Class<?>> candidates = findScheduleBgTargetClasses(fragCls, customTargetCls, hintCls);
+            if (candidates.isEmpty()) {
+                throw new ClassNotFoundException(
+                        "未在 ScheduleFragment 中找到 Glide CustomTarget 子类");
+            }
+            if (candidates.size() > 1) {
+                log("V7 告警: ScheduleFragment 背景 CustomTarget 命中 "
+                        + candidates.size() + " 个候选，将全部接管");
+            }
+            int hooked = 0;
+            StringBuilder hookedNames = new StringBuilder();
+            for (Class<?> targetCls : candidates) {
+                java.lang.reflect.Method onFailed = Xp.findMethod(
+                        targetCls, METHOD_ON_LOAD_FAILED, Drawable.class);
+                if (onFailed == null) {
+                    continue;
+                }
+                Xp.hook(onFailed, chain -> handleScheduleBgLoadFailed(chain, fragCls));
+                hooked++;
+                hookedNames.append(targetCls.getSimpleName()).append(' ');
+            }
+            if (hooked == 0) {
+                throw new NoSuchMethodException("ScheduleFragment CustomTarget#onLoadFailed(Drawable)");
+            }
+            log("hook installed: V7 主题图加载失败灰底拦截 (" + hooked + " 候选: "
+                    + hookedNames.toString().trim() + ")");
+        } catch (Throwable t) {
+            log("V7 主题图灰底拦截 hook FAILED: " + t);
+        }
+    }
+
+    private Object handleScheduleBgLoadFailed(
+            io.github.libxposed.api.XposedInterface.Chain chain, Class<?> fragCls) throws Throwable {
+        if (isDarkModeActiveForSkinGuard()) {
+            return chain.proceed();
+        }
+        ImageView bgView = findScheduleBgImageView(chain.getThisObject(), fragCls);
+        if (bgView == null) {
+            logOnce("V7 hit: 拦截 #888888 灰底写入（背景视图暂未就绪，跳过降级）");
+            return null;
+        }
+        int defId = bgView.getResources().getIdentifier(
+                RES_DRAWABLE_DEFAULT_BG, "drawable", TARGET_PKG);
+        if (defId != 0) {
+            bgView.setImageResource(defId);
+        } else {
+            bgView.setImageDrawable(new ColorDrawable(Color.WHITE));
+        }
+        logOnce("V7 hit: 拦截主题加载失败灰底 (#888888) -> 回退浅色默认背景"
+                + (defId != 0 ? " (" + RES_DRAWABLE_DEFAULT_BG + ")" : " (white)"));
+        return null;
+    }
+
+    private boolean isDarkModeActiveForSkinGuard() {
+        android.content.SharedPreferences prefs = localPrefs();
+        if (prefs == null) {
+            return false;
+        }
+        try {
+            return prefs.contains(FS_KEY_DARK) && prefs.getInt(FS_KEY_DARK, 0) == 1;
+        } catch (Throwable t) {
+            logOnce("V7 读取深色标记失败，按浅色处理: " + t);
+            return false;
+        }
+    }
+
+    private ImageView findScheduleBgImageView(Object targetObj, Class<?> fragCls) {
+        Object frag = findFieldInstanceOf(targetObj, fragCls);
+        if (frag == null) {
+            return null;
+        }
+        try {
+            Object actObj = Xp.callMethod(frag, "getActivity");
+            if (actObj instanceof Activity) {
+                Activity act = (Activity) actObj;
+                int rootId = act.getResources().getIdentifier(
+                        RES_ID_MAIN_ROOT, "id", act.getPackageName());
+                if (rootId != 0) {
+                    View root = act.findViewById(rootId);
+                    if (root instanceof ViewGroup) {
+                        ViewGroup vg = (ViewGroup) root;
+                        if (vg.getChildCount() > 0 && vg.getChildAt(0) instanceof ImageView) {
+                            return (ImageView) vg.getChildAt(0);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            logOnce("V7 查找 Activity 根背景失败，尝试 Fragment 视图: " + t);
+        }
+        try {
+            Object viewObj = Xp.callMethod(frag, "getView");
+            if (viewObj instanceof View) {
+                View fragView = (View) viewObj;
+                int bgId = fragView.getResources().getIdentifier(
+                        RES_ID_SCHEDULE_BG, "id", fragView.getContext().getPackageName());
+                if (bgId != 0) {
+                    View bg = fragView.findViewById(bgId);
+                    if (bg instanceof ImageView) {
+                        return (ImageView) bg;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            logOnce("V7 查找 Fragment 背景视图失败: " + t);
+        }
+        return null;
+    }
+
+    private Object findFieldInstanceOf(Object holder, Class<?> wantedType) {
+        if (holder == null || wantedType == null) {
+            return null;
+        }
+        for (Class<?> c = holder.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                if (!wantedType.isAssignableFrom(f.getType())) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(holder);
+                    if (wantedType.isInstance(v)) {
+                        return v;
+                    }
+                } catch (Throwable t) {
+                    logOnce("V7 反射读取字段失败 (" + f.getName() + "): " + t);
+                }
+            }
+        }
+        return null;
+    }
+
+    static List<Class<?>> findScheduleBgTargetClasses(
+            Class<?> fragCls, Class<?> customTargetCls, Class<?> hintCls) {
+        if (fragCls == null || customTargetCls == null) {
+            return Collections.emptyList();
+        }
+        if (hintCls != null && hintCls.getEnclosingClass() == fragCls
+                && customTargetCls.isAssignableFrom(hintCls)) {
+            List<Class<?>> hinted = new ArrayList<Class<?>>(1);
+            hinted.add(hintCls);
+            return hinted;
+        }
+        Class<?>[] declared = fragCls.getDeclaredClasses();
+        if (declared == null || declared.length == 0) {
+            return Collections.emptyList();
+        }
+        List<Class<?>> matched = new ArrayList<Class<?>>(2);
+        for (Class<?> inner : declared) {
+            if (inner != null && customTargetCls.isAssignableFrom(inner)) {
+                matched.add(inner);
+            }
+        }
+        return matched.isEmpty() ? Collections.<Class<?>>emptyList() : matched;
+    }
+
+    private static File appFilesDir() {
+        Context ctx = appContext();
+        return ctx == null ? null : ctx.getFilesDir();
+    }
+
+    /** 判断路径是否为 Glide 缓存目录下的本地文件路径（排除颜色串、网络 URL 与持久化目录）。 */
+    static boolean isCacheSkinPath(String path) {
+        if (path == null || path.isEmpty() || path.contains("://")) {
+            return false;
+        }
+        String normalized = path.replace('\\', '/');
+        if (!isLocalAbsolutePath(normalized)) {
+            return false;
+        }
+        return normalized.contains(PATH_CACHE_GLIDE)
+                || normalized.contains(PATH_CACHE_IMAGE_DISK);
+    }
+
+    private static boolean isLocalAbsolutePath(String normalized) {
+        if (normalized.startsWith("/")) {
+            return true;
+        }
+        return normalized.length() >= 3
+                && Character.isLetter(normalized.charAt(0))
+                && normalized.charAt(1) == ':'
+                && normalized.charAt(2) == '/';
+    }
+
+    /** 根据缓存文件路径生成持久化目标 File；路径不合法或不在缓存目录时返回 null。 */
+    static File resolvePersistentSkinFile(String cachePath, File filesDir) {
+        if (!isCacheSkinPath(cachePath) || filesDir == null) {
+            return null;
+        }
+        String normalized = cachePath.replace('\\', '/');
+        if (normalized.endsWith("/")) {
+            return null;
+        }
+        int slash = normalized.lastIndexOf('/');
+        String name = slash >= 0 ? normalized.substring(slash + 1) : normalized;
+        if (name.isEmpty() || ".".equals(name) || "..".equals(name)) {
+            return null;
+        }
+        return new File(new File(filesDir, FS_SKINS_DIR), name);
+    }
+
+    /**
+     * 将临时缓存中的主题图片复制到持久目录 {@code files/fs_skins/}；
+     * 若源文件已缺失但持久副本存在，则直接返回持久副本路径以完成自愈；两者皆无则原样返回。
+     */
+    static String persistCacheSkinFile(String rawPath, File filesDir) {
+        File dst = resolvePersistentSkinFile(rawPath, filesDir);
+        if (dst == null) {
+            return rawPath;
+        }
+        File src = new File(rawPath);
+        if (src.isFile() && src.length() > 0L) {
+            boolean needCopy = !dst.isFile() || dst.length() != src.length();
+            if (!needCopy || copyFileAtomically(src, dst)) {
+                if (dst.isFile() && dst.length() > 0L) {
+                    return dst.getAbsolutePath();
+                }
+            }
+            return rawPath;
+        }
+        if (dst.isFile() && dst.length() > 0L) {
+            return dst.getAbsolutePath();
+        }
+        return rawPath;
+    }
+
+    private static boolean copyFileAtomically(File src, File dst) {
+        File parent = dst.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            return false;
+        }
+        File tmp = new File(parent, dst.getName() + TMP_FILE_SUFFIX);
+        try (InputStream in = new FileInputStream(src);
+             OutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[SKIN_COPY_BUFFER_SIZE];
+            int read;
+            while ((read = in.read(buf)) != -1) {
+                out.write(buf, 0, read);
+            }
+            out.flush();
+        } catch (IOException e) {
+            cleanupTempFile(tmp);
+            return false;
+        }
+        if (dst.exists() && !dst.delete()) {
+            cleanupTempFile(tmp);
+            return false;
+        }
+        if (!tmp.renameTo(dst)) {
+            cleanupTempFile(tmp);
+            return false;
+        }
+        return true;
+    }
+
+    private static void cleanupTempFile(File tmp) {
+        if (tmp != null && tmp.exists() && !tmp.delete()) {
+            tmp.deleteOnExit();
+        }
+    }
 
     // ------------------------------------------- 第二阶段：剪标签（由 TRIM_LEARN_TABS 控制，当前启用）
 
