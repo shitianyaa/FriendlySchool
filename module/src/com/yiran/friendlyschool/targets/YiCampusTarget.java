@@ -20,36 +20,52 @@ import android.app.Activity;
 import android.app.Application;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.AssetManager;
+import android.os.Build;
 import android.view.View;
 import android.view.ViewGroup;
 
 import java.io.FileNotFoundException;
-import java.util.Arrays;
-
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 public class YiCampusTarget extends SchoolTargetBase {
 
     private static final String TARGET_PKG = "cn.com.yunma.school.app";
     private static volatile boolean hooksInstalled = false;
     private static volatile boolean systemHooksInstalled = false;
+    private final Map<Method, Runnable> failedDefenseHooks = new LinkedHashMap<>();
 
+    /** 调用栈追踪 SDK 匹配特征（小写），用于阻断应用列表嗅探与异常 shell 调用。 */
     private static final String[] TRACKING_CALLERS = new String[] {
             "hzjizhun", "baihemob", "kuaishou", "weapon", "anythink", "bytedance",
             "byazt", "beizi", "sigmob", "octopus", "ubix", "mob", "sharesdk",
-            "yfanads", "gameley", "domob", "yunma.third.advert", "qumeng", "adscope"
+            "yfanads", "gameley", "domob", "yunma.third.advert", "qumeng", "adscope",
+            "alliance", "meishu", "baidu.mobads", "com.qm.", "com.zj.",
+            "com.ipd.dsp", "windmill", "cn.fly"
     };
+
+    private static final Pattern DANGEROUS_CMD_PATTERN = Pattern.compile(
+            "(?:^|[\\s,\\[\\]\"'=/;:|&<>()])(?:curl|su|sh|ash|bash|chmod)(?:$|[\\s,\\[\\]\"'=;:|&<>()])",
+            Pattern.CASE_INSENSITIVE
+    );
 
     private static final String KW_COURSE = "\u8bfe\u7a0b\u8868";
     private static final String KW_STUDENT = "\u5b66\u751f\u4e13\u4eab";
@@ -81,6 +97,7 @@ public class YiCampusTarget extends SchoolTargetBase {
             @Override
             public void run(ClassLoader appClassLoader) {
                 installAllHooks(appClassLoader);
+                retryFailedDefenseHooks();
             }
         });
     }
@@ -255,6 +272,13 @@ public class YiCampusTarget extends SchoolTargetBase {
         try {
             Class<?> appPmCls = Xp.findClassIfExists("android.app.ApplicationPackageManager", cl);
             if (appPmCls != null) {
+                int pkgCount = 0;
+                int appCount = 0;
+                int pkgInfoCount = 0;
+                int appInfoCount = 0;
+                int queryCount = 0;
+                int resolveCount = 0;
+
                 Hooker getPkgsHook = chain -> {
                     Object result = chain.proceed();
                     if (isCallerTracked()) {
@@ -263,26 +287,74 @@ public class YiCampusTarget extends SchoolTargetBase {
                     }
                     return result;
                 };
+                Hooker getAppsHook = chain -> {
+                    Object result = chain.proceed();
+                    if (isCallerTracked()) {
+                        logOnce("PrivacyShield: BLOCKED getInstalledApplications for tracking SDK");
+                        return new ArrayList<ApplicationInfo>();
+                    }
+                    return result;
+                };
+                Hooker getPkgInfoHook = createPackageQueryHook("getPackageInfo");
+                Hooker getAppInfoHook = createPackageQueryHook("getApplicationInfo");
+                Hooker queryIntentHook = chain -> {
+                    if (shouldBlockIntentQuery(extractFirstIntent(chain))) {
+                        logOnce("PrivacyShield: BLOCKED queryIntentActivities for tracking SDK");
+                        return new ArrayList<ResolveInfo>();
+                    }
+                    return chain.proceed();
+                };
+                Hooker resolveActivityHook = chain -> {
+                    if (shouldBlockIntentQuery(extractFirstIntent(chain))) {
+                        logOnce("PrivacyShield: BLOCKED resolveActivity for tracking SDK");
+                        return null;
+                    }
+                    return chain.proceed();
+                };
 
-                for (Method m : appPmCls.getDeclaredMethods()) {
-                    if ("getInstalledPackages".equals(m.getName())) {
-                        Xp.hook(m, getPkgsHook);
-                    } else if ("getInstalledApplications".equals(m.getName())) {
-                        Xp.hook(m, chain -> {
-                            Object result = chain.proceed();
-                            if (isCallerTracked()) {
-                                logOnce("PrivacyShield: BLOCKED getInstalledApplications for tracking SDK");
-                                return new ArrayList<ApplicationInfo>();
-                            }
-                            return result;
-                        });
+                for (Method m : findDefenseMethods(appPmCls)) {
+                    String name = m.getName();
+                    if ("getInstalledPackages".equals(name)) {
+                        pkgCount += registerDefenseHook(m, ExceptionMode.DEFAULT, getPkgsHook);
+                    } else if ("getInstalledApplications".equals(name)) {
+                        appCount += registerDefenseHook(m, ExceptionMode.DEFAULT, getAppsHook);
+                    } else if ("getPackageInfo".equals(name)) {
+                        pkgInfoCount += registerDefenseHook(m, ExceptionMode.PASSTHROUGH, getPkgInfoHook);
+                    } else if ("getApplicationInfo".equals(name)) {
+                        appInfoCount += registerDefenseHook(m, ExceptionMode.PASSTHROUGH, getAppInfoHook);
+                    } else if ("queryIntentActivities".equals(name)) {
+                        queryCount += registerDefenseHook(m, ExceptionMode.DEFAULT, queryIntentHook);
+                    } else if ("resolveActivity".equals(name)) {
+                        resolveCount += registerDefenseHook(m, ExceptionMode.DEFAULT, resolveActivityHook);
                     }
                 }
-                logOnce("hook installed: PrivacyShield (App List Armor)");
+
+                if (pkgCount == 0 || appCount == 0 || pkgInfoCount == 0 || appInfoCount == 0
+                        || queryCount == 0 || resolveCount == 0) {
+                    log("MISS: PrivacyShield partial hook (pkgs=" + pkgCount + ", apps=" + appCount
+                            + ", pkgInfo=" + pkgInfoCount + ", appInfo=" + appInfoCount
+                            + ", query=" + queryCount + ", resolve=" + resolveCount + ")");
+                }
+                logOnce("hook installed: PrivacyShield (App List Armor: pkgs=" + pkgCount
+                        + ", apps=" + appCount + ", pkgInfo=" + pkgInfoCount
+                        + ", appInfo=" + appInfoCount + ", query=" + queryCount
+                        + ", resolve=" + resolveCount + ")");
+            } else {
+                log("MISS: android.app.ApplicationPackageManager not found");
             }
         } catch (Throwable t) {
             log("installPrivacyDefense FAILED: " + t);
         }
+        hookAllChecked(Intent.class, "resolveActivity", chain -> {
+            Intent self = (chain.getThisObject() instanceof Intent)
+                    ? (Intent) chain.getThisObject()
+                    : null;
+            if (shouldBlockIntentQuery(self)) {
+                logOnce("PrivacyShield: BLOCKED Intent#resolveActivity for tracking SDK");
+                return null;
+            }
+            return chain.proceed();
+        }, "PrivacyShield Intent#resolveActivity");
     }
     private void installClipboardDefense() {
         try {
@@ -337,68 +409,155 @@ public class YiCampusTarget extends SchoolTargetBase {
         try {
             Class<?> curlUtilsCls = Xp.findClassIfExists("com.yunma.baseextend.curl.CurlUtils", cl);
             if (curlUtilsCls != null) {
-                hookAllMethodsNoop(curlUtilsCls, "loadAndTestCurlBinaries", "CurlUtils#loadAndTestCurlBinaries blocked");
-                hookAllMethodsNoop(curlUtilsCls, "execute", "CurlUtils#execute blocked");
-                hookAllMethodsNoop(curlUtilsCls, "runCustomCommand", "CurlUtils#runCustomCommand blocked");
-                hookAllMethodsNoop(curlUtilsCls, "run", "CurlUtils#run blocked");
+                hookAllChecked(curlUtilsCls, "startTestDomains", chain -> {
+                    logOnce("BLOCKED CurlUtils#startTestDomains");
+                    return null;
+                }, "CurlUtils#startTestDomains blocked");
+                for (Class<?> inner : curlUtilsCls.getDeclaredClasses()) {
+                    if (inner.getSimpleName().contains("RunCustomCommand")) {
+                        hookAllChecked(inner, "doInBackground", chain -> {
+                            logOnce("BLOCKED " + inner.getSimpleName() + "#doInBackground");
+                            return null;
+                        }, inner.getSimpleName() + "#doInBackground blocked");
+                    }
+                }
+            } else {
+                log("MISS: com.yunma.baseextend.curl.CurlUtils not found");
             }
 
             Class<?> cpuUtilsCls = Xp.findClassIfExists("com.yunma.baseextend.curl.CpuUtils", cl);
             if (cpuUtilsCls != null) {
-                for (Method m : cpuUtilsCls.getDeclaredMethods()) {
+                int count = 0;
+                for (Method m : findDefenseMethods(cpuUtilsCls)) {
                     if (m.getReturnType() == String.class) {
-                        Xp.hook(m, chain -> "unknown");
+                        count += registerDefenseHook(m, ExceptionMode.DEFAULT, chain -> "unknown");
                     }
                 }
-                logOnce("hook installed: CpuUtils neutralized");
+                if (count > 0) {
+                    logOnce("hook installed: CpuUtils neutralized (" + count + ")");
+                }
+            } else {
+                log("MISS: com.yunma.baseextend.curl.CpuUtils not found");
             }
 
-            Class<?> jzShellCls = Xp.findClassIfExists("cn.hzjizhun.admin.util.ShellUtils", cl);
-            if (jzShellCls != null) {
-                for (Method m : jzShellCls.getDeclaredMethods()) {
-                    if ("execCommand".equals(m.getName())) {
-                        Xp.hook(m, chain -> {
-                            log("BLOCKED JiZhun ShellUtils#execCommand");
-                            return null;
-                        });
-                    }
-                }
-                logOnce("hook installed: JiZhun ShellUtils blocked");
-            }
-
-            Class<?> bhShellCls = Xp.findClassIfExists("com.baihemob.ad.util.ShellUtils", cl);
-            if (bhShellCls != null) {
-                for (Method m : bhShellCls.getDeclaredMethods()) {
-                    if ("execCommand".equals(m.getName())) {
-                        Xp.hook(m, chain -> {
-                            log("BLOCKED BaiHeMob ShellUtils#execCommand");
-                            return null;
-                        });
-                    }
-                }
-                logOnce("hook installed: BaiHeMob ShellUtils blocked");
-            }
+            hookFileInfoUtils(cl, "cn.hzjizhun.admin.util.FileInfoUtils", "JiZhun FileInfoUtils");
+            hookFileInfoUtils(cl, "com.baihemob.ad.util.FileInfoUtils", "BaiHeMob FileInfoUtils");
+            hookShellUtils(cl, "cn.hzjizhun.admin.util.ShellUtils", "JiZhun ShellUtils");
+            hookShellUtils(cl, "com.baihemob.ad.util.ShellUtils", "BaiHeMob ShellUtils");
 
             Class<?> cmdActCls = Xp.findClassIfExists("com.yunma.baseextend.base.activity.command.CommandActivity", cl);
             if (cmdActCls != null) {
-                Xp.hookAllNamed(cmdActCls, "onCreate", chain -> {
-                    log("DESTROYING CommandActivity immediately on onCreate");
+                hookAllChecked(cmdActCls, "onCreate", chain -> {
+                    Object result = chain.proceed();
+                    logOnce("DESTROYING CommandActivity safely after onCreate");
                     Object self = chain.getThisObject();
                     if (self instanceof Activity) {
                         ((Activity) self).finish();
                     }
-                    return null;
-                });
-                logOnce("hook installed: CommandActivity auto-destroy");
+                    return result;
+                }, "CommandActivity safe auto-destroy");
+            } else {
+                log("MISS: com.yunma.baseextend.base.activity.command.CommandActivity not found");
             }
 
             Class<?> cmdDlgCls = Xp.findClassIfExists("com.yunma.baseextend.widget.dialog.CommandDialog", cl);
             if (cmdDlgCls != null) {
-                hookAllMethodsNoop(cmdDlgCls, "show", "CommandDialog#show blocked");
+                hookAllChecked(cmdDlgCls, "show", chain -> null, "CommandDialog#show blocked");
+            } else {
+                log("MISS: com.yunma.baseextend.widget.dialog.CommandDialog not found");
             }
         } catch (Throwable t) {
             log("installBackdoorBlocker FAILED: " + t);
         }
+    }
+
+    private void hookFileInfoUtils(ClassLoader cl, String className, String label) {
+        Class<?> cls = Xp.findClassIfExists(className, cl);
+        if (cls == null) {
+            log("MISS: " + className + " not found");
+            return;
+        }
+        int count = 0;
+        for (Method m : findDefenseMethods(cls)) {
+            String name = m.getName();
+            if ("readShellText".equals(name) || "readShellPath".equals(name)) {
+                final Object safeRet = m.getReturnType() == String.class ? "" : null;
+                count += registerDefenseHook(m, ExceptionMode.DEFAULT, chain -> {
+                    logOnce("BLOCKED " + label + "#" + name);
+                    return safeRet;
+                });
+            }
+        }
+        if (count > 0) {
+            logOnce("hook installed: " + label + " blocked (" + count + ")");
+        } else {
+            log("MISS: " + className + "#readShellText/readShellPath not found");
+        }
+    }
+
+    private void hookShellUtils(ClassLoader cl, String className, String label) {
+        Class<?> cls = Xp.findClassIfExists(className, cl);
+        if (cls == null) {
+            log("MISS: " + className + " not found");
+            return;
+        }
+        hookAllChecked(cls, "execCommand", chain -> {
+            logOnce("BLOCKED " + label + "#execCommand");
+            return null;
+        }, label + " blocked");
+    }
+
+    private void hookAllChecked(Class<?> clazz, String methodName, Hooker hooker, String label) {
+        int count = 0;
+        for (Method method : findDefenseMethods(clazz)) {
+            if (methodName.equals(method.getName())) {
+                count += registerDefenseHook(method, ExceptionMode.DEFAULT, hooker);
+            }
+        }
+        if (count > 0) {
+            logOnce("hook installed: " + label + " (" + count + ")");
+        } else {
+            log("MISS: " + label + " -> " + clazz.getName() + "#" + methodName + " not found");
+        }
+    }
+
+    private Method[] findDefenseMethods(Class<?> owner) {
+        try {
+            return owner.getDeclaredMethods();
+        } catch (LinkageError | SecurityException e) {
+            log("defense hook discovery FAILED: " + owner.getName() + ": " + e);
+            return new Method[0];
+        }
+    }
+
+    private int registerDefenseHook(Method method, ExceptionMode mode, Hooker hooker) {
+        Runnable register = () -> Xp.hook(method, mode, hooker);
+        if (tryRegisterDefenseHook(method, register)) {
+            return 1;
+        }
+        failedDefenseHooks.put(method, register);
+        return 0;
+    }
+
+    private boolean tryRegisterDefenseHook(Method method, Runnable register) {
+        try {
+            register.run();
+            return true;
+        } catch (Throwable t) {
+            log("defense hook FAILED: " + method + ": " + t);
+            return false;
+        }
+    }
+
+    /** 仅在 App 就绪回调重试失败挂点，已经安装的重载不重复注册。 */
+    private synchronized void retryFailedDefenseHooks() {
+        failedDefenseHooks.entrySet().removeIf(entry -> {
+            if (!tryRegisterDefenseHook(entry.getKey(), entry.getValue())) {
+                return false;
+            }
+            log("defense hook installed on retry: " + entry.getKey());
+            return true;
+        });
     }
     private void installAdInitBlocker(ClassLoader cl) {
         try {
@@ -1287,23 +1446,151 @@ public class YiCampusTarget extends SchoolTargetBase {
         }
     }
 
-    private boolean isDangerousCommand(String cmd) {
-        if (cmd == null || cmd.isEmpty()) return false;
-        String low = cmd.toLowerCase();
-        return low.contains("curl") || low.contains("/curl") ||
-               low.contains("su") || low.contains("sh") ||
-               low.contains("chmod");
+    /**
+     * 判断命令文本是否命中高危 shell/二进制执行（按路径或词边界匹配，避免误伤含 {@code sh}/{@code su} 子串的正常命令）。
+     *
+     * @param cmd 待执行命令字符串，可为 {@code null}
+     * @return 命中高危命令返回 {@code true}
+     */
+    static boolean isDangerousCommand(String cmd) {
+        if (cmd == null || cmd.isEmpty()) {
+            return false;
+        }
+        return DANGEROUS_CMD_PATTERN.matcher(cmd).find();
+    }
+
+    private Hooker createPackageQueryHook(final String methodLabel) {
+        boolean allowWebViewProviderLookup = "getPackageInfo".equals(methodLabel);
+        return chain -> {
+            Object arg0 = chain.getArgs().isEmpty() ? null : chain.getArg(0);
+            String queriedPkg = extractQueriedPackageName(arg0);
+            if (isThirdPartyPackageQuery(queriedPkg)
+                    && isCallerTracked(Thread.currentThread().getStackTrace(), allowWebViewProviderLookup)) {
+                logOnce("PrivacyShield: BLOCKED " + methodLabel + " for tracking SDK");
+                throw new PackageManager.NameNotFoundException(queriedPkg);
+            }
+            return chain.proceed();
+        };
+    }
+
+    /**
+     * 判断单个包查询是否为有效的非宿主包探测，供调用前先短路以避开无谓的栈抓取。
+     *
+     * @param targetPackageName 被查询包名
+     * @return 为非空、非宿主自身包名时返回 {@code true}
+     */
+    static boolean isThirdPartyPackageQuery(String targetPackageName) {
+        return targetPackageName != null
+                && !targetPackageName.isEmpty()
+                && !TARGET_PKG.equals(targetPackageName);
+    }
+
+    /**
+     * 判断单个包查询（{@code getPackageInfo}/{@code getApplicationInfo}）是否应拦截。
+     *
+     * <p>追踪调用方读取宿主自身 {@value #TARGET_PKG} 元数据时放行，避免初始化空指针；
+     * 探测其他已安装应用时拦截并模拟未安装。</p>
+     *
+     * @param targetPackageName 被查询包名
+     * @param callerTracked     调用栈是否命中 {@link #TRACKING_CALLERS}
+     * @return 需要拦截返回 {@code true}
+     */
+    static boolean shouldBlockPackageQuery(String targetPackageName, boolean callerTracked) {
+        return callerTracked && isThirdPartyPackageQuery(targetPackageName);
+    }
+
+    /**
+     * 判断 Intent 显式目标包与组件包是否指向宿主之外的目标，用于前置短路栈抓取。
+     *
+     * @param explicitPackage  {@code Intent#getPackage()} 值，可为 {@code null}
+     * @param componentPackage {@code Intent#getComponent().getPackageName()} 值，可为 {@code null}
+     * @return 非显式宿主自身目标时返回 {@code true}
+     */
+    static boolean isThirdPartyIntentTarget(String explicitPackage, String componentPackage) {
+        return !TARGET_PKG.equals(componentPackage != null ? componentPackage : explicitPackage);
+    }
+
+    /**
+     * 判断显式目标包与组件包是否应触发 Intent 嗅探拦截。
+     *
+     * @param explicitPackage  {@code Intent#getPackage()} 值，可为 {@code null}
+     * @param componentPackage {@code Intent#getComponent().getPackageName()} 值，可为 {@code null}
+     * @param callerTracked    调用栈是否命中 {@link #TRACKING_CALLERS}
+     * @return 需要拦截返回 {@code true}
+     */
+    static boolean shouldBlockIntentTarget(String explicitPackage, String componentPackage, boolean callerTracked) {
+        return callerTracked && isThirdPartyIntentTarget(explicitPackage, componentPackage);
+    }
+
+    /**
+     * 判断调用栈类名是否命中追踪/广告 SDK 特征。
+     *
+     * @param className 全限定类名，可为 {@code null}
+     * @return 命中返回 {@code true}
+     */
+    static boolean isTrackedClassName(String className) {
+        if (className == null || className.isEmpty()) {
+            return false;
+        }
+        String lowerName = className.toLowerCase(Locale.ROOT);
+        for (String tracked : TRACKING_CALLERS) {
+            if (lowerName.contains(tracked)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Intent extractFirstIntent(io.github.libxposed.api.XposedInterface.Chain chain) {
+        if (chain.getArgs().isEmpty()) {
+            return null;
+        }
+        Object arg0 = chain.getArg(0);
+        return arg0 instanceof Intent ? (Intent) arg0 : null;
+    }
+
+    private static String extractQueriedPackageName(Object arg0) {
+        if (arg0 instanceof String) {
+            return (String) arg0;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && arg0 instanceof android.content.pm.VersionedPackage) {
+            return ((android.content.pm.VersionedPackage) arg0).getPackageName();
+        }
+        return null;
+    }
+
+    private boolean shouldBlockIntentQuery(Intent intent) {
+        if (intent == null) {
+            return false;
+        }
+        String pkg = intent.getPackage();
+        ComponentName component = intent.getComponent();
+        if (component == null && pkg == null) {
+            Intent selector = intent.getSelector();
+            if (selector != null) {
+                // Android 从外层 Intent 读取包名限制，不能用 selector 的包名认定宿主目标。
+                component = selector.getComponent();
+            }
+        }
+        String componentPkg = component != null ? component.getPackageName() : null;
+        return isThirdPartyIntentTarget(pkg, componentPkg) && isCallerTracked();
     }
 
     private boolean isCallerTracked() {
-        StackTraceElement[] stack = Thread.currentThread().getStackTrace();
-        if (stack == null) return false;
+        return isCallerTracked(Thread.currentThread().getStackTrace(), false);
+    }
+
+    static boolean isCallerTracked(StackTraceElement[] stack, boolean allowWebViewProviderLookup) {
         for (StackTraceElement elem : stack) {
-            String cname = elem.getClassName().toLowerCase();
-            for (String tracked : TRACKING_CALLERS) {
-                if (cname.contains(tracked)) {
-                    return true;
-                }
+            String className = elem.getClassName();
+            if (allowWebViewProviderLookup && "android.webkit.WebViewFactory".equals(className)
+                    && "getWebViewContextAndSetProvider".equals(elem.getMethodName())) {
+                // 此框架方法只查询系统选中的 WebView 提供方。
+                return false;
+            }
+            if (isTrackedClassName(className)) {
+                return true;
             }
         }
         return false;
