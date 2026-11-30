@@ -1460,10 +1460,12 @@ public class YiCampusTarget extends SchoolTargetBase {
     }
 
     private Hooker createPackageQueryHook(final String methodLabel) {
+        boolean allowWebViewProviderLookup = "getPackageInfo".equals(methodLabel);
         return chain -> {
             Object arg0 = chain.getArgs().isEmpty() ? null : chain.getArg(0);
             String queriedPkg = extractQueriedPackageName(arg0);
-            if (isThirdPartyPackageQuery(queriedPkg) && isCallerTracked()) {
+            if (isThirdPartyPackageQuery(queriedPkg)
+                    && isCallerTracked(Thread.currentThread().getStackTrace(), allowWebViewProviderLookup)) {
                 logOnce("PrivacyShield: BLOCKED " + methodLabel + " for tracking SDK");
                 throw new PackageManager.NameNotFoundException(queriedPkg);
             }
@@ -1505,7 +1507,7 @@ public class YiCampusTarget extends SchoolTargetBase {
      * @return 非显式宿主自身目标时返回 {@code true}
      */
     static boolean isThirdPartyIntentTarget(String explicitPackage, String componentPackage) {
-        return !TARGET_PKG.equals(explicitPackage) && !TARGET_PKG.equals(componentPackage);
+        return !TARGET_PKG.equals(componentPackage != null ? componentPackage : explicitPackage);
     }
 
     /**
@@ -1564,17 +1566,30 @@ public class YiCampusTarget extends SchoolTargetBase {
         }
         String pkg = intent.getPackage();
         ComponentName component = intent.getComponent();
+        if (component == null && pkg == null) {
+            Intent selector = intent.getSelector();
+            if (selector != null) {
+                // Android 从外层 Intent 读取包名限制，不能用 selector 的包名认定宿主目标。
+                component = selector.getComponent();
+            }
+        }
         String componentPkg = component != null ? component.getPackageName() : null;
         return isThirdPartyIntentTarget(pkg, componentPkg) && isCallerTracked();
     }
 
     private boolean isCallerTracked() {
-        StackTraceElement[] stack = Thread.currentThread().getStackTrace();
-        if (stack == null) {
-            return false;
-        }
+        return isCallerTracked(Thread.currentThread().getStackTrace(), false);
+    }
+
+    static boolean isCallerTracked(StackTraceElement[] stack, boolean allowWebViewProviderLookup) {
         for (StackTraceElement elem : stack) {
-            if (isTrackedClassName(elem.getClassName())) {
+            String className = elem.getClassName();
+            if (allowWebViewProviderLookup && "android.webkit.WebViewFactory".equals(className)
+                    && "getWebViewContextAndSetProvider".equals(elem.getMethodName())) {
+                // 此框架方法只查询系统选中的 WebView 提供方。
+                return false;
+            }
+            if (isTrackedClassName(className)) {
                 return true;
             }
         }
