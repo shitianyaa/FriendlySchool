@@ -26,6 +26,7 @@ import android.view.ViewGroup;
 import android.widget.ImageView;
 import android.widget.Toast;
 
+import java.io.DataInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -34,7 +35,13 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.Serializable;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -455,8 +462,8 @@ public class WakeUpTarget extends SchoolTargetBase {
 
         // V组：本地解锁外观功能（夜间/简洁/皮肤）及主题缓存持久/灰底兜底
         if (UNLOCK_APPEARANCE) {
-            installAppearanceUnlock(cl);
-            installSkinPersistenceHooks(cl);
+            boolean appearanceInstalled = installAppearanceUnlock(cl);
+            installSkinPersistenceHooks(cl, appearanceInstalled);
         }
 
         // L6/L9 顶栏图标：资源 id + 生命周期收口 + 访问器兜底 + 礼包加载器签名发现
@@ -1247,7 +1254,7 @@ public class WakeUpTarget extends SchoolTargetBase {
      * 分支；此时若存储接管没装上，切换结果就写进没人读的账号键。任一步抛错则撤销本组本次已装的
      * 全部 hook 并逐条记录；其他广告/界面 hook 不受影响。
      */
-    private void installAppearanceUnlock(ClassLoader cl) {
+    private boolean installAppearanceUnlock(ClassLoader cl) {
         final java.lang.reflect.Method mIsVip;
         final java.lang.reflect.Method mReadDark;
         final java.lang.reflect.Method mWriteDark;
@@ -1263,7 +1270,7 @@ public class WakeUpTarget extends SchoolTargetBase {
             mWriteSimple = Xp.findMethod(spuCls, "OooO", boolean.class);
         } catch (Throwable t) {
             log("V组未安装：查方法失败，一条都不装（保持原逻辑）: " + t);
-            return;
+            return false;
         }
         StringBuilder missing = new StringBuilder();
         if (mIsVip == null) {
@@ -1283,7 +1290,7 @@ public class WakeUpTarget extends SchoolTargetBase {
         }
         if (missing.length() > 0) {
             log("V组未安装：缺少" + missing + "，一条都不装（保持原逻辑）");
-            return;
+            return false;
         }
 
         final java.util.List<io.github.libxposed.api.XposedInterface.HookHandle> installed =
@@ -1374,6 +1381,7 @@ public class WakeUpTarget extends SchoolTargetBase {
                 return Boolean.TRUE;
             }));
             log("hook installed: V1 会员门禁 o00O0000#OooOOO0 -> true");
+            return true;
         } catch (Throwable t) {
             log("V组安装失败，撤销本次已装的 " + installed.size() + " 条: " + t);
             for (int i = installed.size() - 1; i >= 0; i--) {
@@ -1387,6 +1395,7 @@ public class WakeUpTarget extends SchoolTargetBase {
                 }
             }
         }
+        return false;
     }
 
     /**
@@ -1479,12 +1488,13 @@ public class WakeUpTarget extends SchoolTargetBase {
     /**
      * 修复开启 V1 会员解锁后“隔很久启动画面发暗灰（并非深色模式）”的根因：
      * 1) V6：应用皮肤与读取 TableConfig 时，将 Glide 临时目录（/cache/glide/ 等）内的壁纸文件
-     *    原子复制到 App 持久目录 files/fs_skins/ 并写回配置，避免系统清理缓存导致路径失效；
+     *    原子复制到 App 持久目录 files/fs_skins/。设置皮肤时保存持久路径；
+     *    读取历史配置时只返回持久路径，避免覆盖期间发生的新设置。
      * 2) V7：按框架基类 Glide CustomTarget 动态发现 ScheduleFragment 的背景加载目标，
      *    在非深色模式下拦截其 onLoadFailed 写死 -7829368 (#888888) 灰块的逻辑，
      *    改为恢复官方浅色默认背景 main_gradient_background（兜底纯白）。
      */
-    private void installSkinPersistenceHooks(ClassLoader cl) {
+    private void installSkinPersistenceHooks(ClassLoader cl, boolean appearanceInstalled) {
         if (cl == null) {
             logOnce("V6/V7 未安装：ClassLoader 为空");
             return;
@@ -1494,7 +1504,9 @@ public class WakeUpTarget extends SchoolTargetBase {
         hookSkinPathSetter(cl, CLS_TABLE_CONFIG, METHOD_SET_BACKGROUND,
                 "V6 TableConfig 背景写入持久化");
         hookTableConfigGetBackground(cl);
-        hookScheduleBgLoadFailed(cl);
+        if (appearanceInstalled) {
+            hookScheduleBgLoadFailed(cl);
+        }
     }
 
     private void hookSkinPathSetter(ClassLoader cl, String className, String methodName,
@@ -1543,14 +1555,6 @@ public class WakeUpTarget extends SchoolTargetBase {
                 }
                 String healed = persistCacheSkinFile(bg, appFilesDir());
                 if (!bg.equals(healed)) {
-                    Object self = chain.getThisObject();
-                    if (self != null) {
-                        try {
-                            Xp.callMethod(self, METHOD_SET_BACKGROUND, healed);
-                        } catch (Throwable t) {
-                            logOnce("V6 写回持久背景失败: " + t);
-                        }
-                    }
                     logOnce("V6 hit: 历史主题缓存已迁移 -> " + healed);
                 }
                 return healed;
@@ -1572,26 +1576,15 @@ public class WakeUpTarget extends SchoolTargetBase {
                         "未在 ScheduleFragment 中找到 Glide CustomTarget 子类");
             }
             if (candidates.size() > 1) {
-                log("V7 告警: ScheduleFragment 背景 CustomTarget 命中 "
-                        + candidates.size() + " 个候选，将全部接管");
+                log("V7 未安装：无法在 " + candidates.size() + " 个 CustomTarget 中确定背景目标");
+                return;
             }
-            int hooked = 0;
-            StringBuilder hookedNames = new StringBuilder();
-            for (Class<?> targetCls : candidates) {
-                java.lang.reflect.Method onFailed = Xp.findMethod(
-                        targetCls, METHOD_ON_LOAD_FAILED, Drawable.class);
-                if (onFailed == null) {
-                    continue;
-                }
-                Xp.hook(onFailed, chain -> handleScheduleBgLoadFailed(chain, fragCls));
-                hooked++;
-                hookedNames.append(targetCls.getSimpleName()).append(' ');
-            }
-            if (hooked == 0) {
-                throw new NoSuchMethodException("ScheduleFragment CustomTarget#onLoadFailed(Drawable)");
-            }
-            log("hook installed: V7 主题图加载失败灰底拦截 (" + hooked + " 候选: "
-                    + hookedNames.toString().trim() + ")");
+            Class<?> targetCls = candidates.get(0);
+            // 只挂目标自己的回调，避免将继承自 Glide 的共享实现挂到所有图片请求上。
+            java.lang.reflect.Method onFailed = targetCls.getDeclaredMethod(
+                    METHOD_ON_LOAD_FAILED, Drawable.class);
+            Xp.hook(onFailed, chain -> handleScheduleBgLoadFailed(chain, fragCls));
+            log("hook installed: V7 主题图加载失败灰底拦截 (" + targetCls.getSimpleName() + ")");
         } catch (Throwable t) {
             log("V7 主题图灰底拦截 hook FAILED: " + t);
         }
@@ -1599,13 +1592,12 @@ public class WakeUpTarget extends SchoolTargetBase {
 
     private Object handleScheduleBgLoadFailed(
             io.github.libxposed.api.XposedInterface.Chain chain, Class<?> fragCls) throws Throwable {
-        if (isDarkModeActiveForSkinGuard()) {
+        if (!isLightModeConfirmedForSkinGuard()) {
             return chain.proceed();
         }
         ImageView bgView = findScheduleBgImageView(chain.getThisObject(), fragCls);
         if (bgView == null) {
-            logOnce("V7 hit: 拦截 #888888 灰底写入（背景视图暂未就绪，跳过降级）");
-            return null;
+            return chain.proceed();
         }
         int defId = bgView.getResources().getIdentifier(
                 RES_DRAWABLE_DEFAULT_BG, "drawable", TARGET_PKG);
@@ -1619,15 +1611,15 @@ public class WakeUpTarget extends SchoolTargetBase {
         return null;
     }
 
-    private boolean isDarkModeActiveForSkinGuard() {
+    private boolean isLightModeConfirmedForSkinGuard() {
         android.content.SharedPreferences prefs = localPrefs();
         if (prefs == null) {
             return false;
         }
         try {
-            return prefs.contains(FS_KEY_DARK) && prefs.getInt(FS_KEY_DARK, 0) == 1;
+            return prefs.getInt(FS_KEY_DARK, -1) == 0;
         } catch (Throwable t) {
-            logOnce("V7 读取深色标记失败，按浅色处理: " + t);
+            logOnce("V7 读取深色标记失败，保留宿主处理: " + t);
             return false;
         }
     }
@@ -1764,7 +1756,15 @@ public class WakeUpTarget extends SchoolTargetBase {
         if (name.isEmpty() || ".".equals(name) || "..".equals(name)) {
             return null;
         }
-        return new File(new File(filesDir, FS_SKINS_DIR), name);
+        // 同名 Glide 条目可来自不同缓存目录。路径摘要在缓存被清理后仍能定位副本。
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(normalized.getBytes(StandardCharsets.UTF_8));
+            String sourceId = Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+            return new File(new File(new File(filesDir, FS_SKINS_DIR), sourceId), name);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
     }
 
     /**
@@ -1778,8 +1778,7 @@ public class WakeUpTarget extends SchoolTargetBase {
         }
         File src = new File(rawPath);
         if (src.isFile() && src.length() > 0L) {
-            boolean needCopy = !dst.isFile() || dst.length() != src.length();
-            if (!needCopy || copyFileAtomically(src, dst)) {
+            if (hasSameSkinContent(src, dst) || copyFileAtomically(src, dst)) {
                 if (dst.isFile() && dst.length() > 0L) {
                     return dst.getAbsolutePath();
                 }
@@ -1792,33 +1791,57 @@ public class WakeUpTarget extends SchoolTargetBase {
         return rawPath;
     }
 
+    private static boolean hasSameSkinContent(File src, File dst) {
+        if (!dst.isFile() || src.length() != dst.length()) {
+            return false;
+        }
+        try (InputStream source = new FileInputStream(src);
+             DataInputStream saved = new DataInputStream(new FileInputStream(dst))) {
+            byte[] sourceBytes = new byte[SKIN_COPY_BUFFER_SIZE];
+            byte[] savedBytes = new byte[SKIN_COPY_BUFFER_SIZE];
+            int read;
+            while ((read = source.read(sourceBytes)) != -1) {
+                saved.readFully(savedBytes, 0, read);
+                for (int i = 0; i < read; i++) {
+                    if (sourceBytes[i] != savedBytes[i]) {
+                        return false;
+                    }
+                }
+            }
+            return saved.read() == -1;
+        } catch (IOException e) {
+            Xp.log("V6 比较壁纸副本失败，将尝试重新复制: " + e);
+            return false;
+        }
+    }
+
     private static boolean copyFileAtomically(File src, File dst) {
         File parent = dst.getParentFile();
-        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
-            return false;
-        }
-        File tmp = new File(parent, dst.getName() + TMP_FILE_SUFFIX);
-        try (InputStream in = new FileInputStream(src);
-             OutputStream out = new FileOutputStream(tmp)) {
-            byte[] buf = new byte[SKIN_COPY_BUFFER_SIZE];
-            int read;
-            while ((read = in.read(buf)) != -1) {
-                out.write(buf, 0, read);
+        File tmp = null;
+        try {
+            Files.createDirectories(parent.toPath());
+            tmp = File.createTempFile("skin-", TMP_FILE_SUFFIX, parent);
+            try (InputStream in = new FileInputStream(src);
+                 OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buffer = new byte[SKIN_COPY_BUFFER_SIZE];
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    out.write(buffer, 0, read);
+                }
             }
-            out.flush();
+            if (tmp.length() == 0L) {
+                Xp.log("V6 壁纸复制结果为空，保留原副本");
+                return false;
+            }
+            Files.move(tmp.toPath(), dst.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            return true;
         } catch (IOException e) {
-            cleanupTempFile(tmp);
+            Xp.log("V6 持久化壁纸失败: " + e);
             return false;
-        }
-        if (dst.exists() && !dst.delete()) {
+        } finally {
             cleanupTempFile(tmp);
-            return false;
         }
-        if (!tmp.renameTo(dst)) {
-            cleanupTempFile(tmp);
-            return false;
-        }
-        return true;
     }
 
     private static void cleanupTempFile(File tmp) {

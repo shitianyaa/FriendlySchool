@@ -39,8 +39,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -49,6 +51,7 @@ public class YiCampusTarget extends SchoolTargetBase {
     private static final String TARGET_PKG = "cn.com.yunma.school.app";
     private static volatile boolean hooksInstalled = false;
     private static volatile boolean systemHooksInstalled = false;
+    private final Map<Method, Runnable> failedDefenseHooks = new LinkedHashMap<>();
 
     /** 调用栈追踪 SDK 匹配特征（小写），用于阻断应用列表嗅探与异常 shell 调用。 */
     private static final String[] TRACKING_CALLERS = new String[] {
@@ -94,6 +97,7 @@ public class YiCampusTarget extends SchoolTargetBase {
             @Override
             public void run(ClassLoader appClassLoader) {
                 installAllHooks(appClassLoader);
+                retryFailedDefenseHooks();
             }
         });
     }
@@ -308,56 +312,49 @@ public class YiCampusTarget extends SchoolTargetBase {
                     return chain.proceed();
                 };
 
-                for (Method m : appPmCls.getDeclaredMethods()) {
+                for (Method m : findDefenseMethods(appPmCls)) {
                     String name = m.getName();
                     if ("getInstalledPackages".equals(name)) {
-                        Xp.hook(m, getPkgsHook);
-                        pkgCount++;
+                        pkgCount += registerDefenseHook(m, ExceptionMode.DEFAULT, getPkgsHook);
                     } else if ("getInstalledApplications".equals(name)) {
-                        Xp.hook(m, getAppsHook);
-                        appCount++;
+                        appCount += registerDefenseHook(m, ExceptionMode.DEFAULT, getAppsHook);
                     } else if ("getPackageInfo".equals(name)) {
-                        Xp.hook(m, ExceptionMode.PASSTHROUGH, getPkgInfoHook);
-                        pkgInfoCount++;
+                        pkgInfoCount += registerDefenseHook(m, ExceptionMode.PASSTHROUGH, getPkgInfoHook);
                     } else if ("getApplicationInfo".equals(name)) {
-                        Xp.hook(m, ExceptionMode.PASSTHROUGH, getAppInfoHook);
-                        appInfoCount++;
+                        appInfoCount += registerDefenseHook(m, ExceptionMode.PASSTHROUGH, getAppInfoHook);
                     } else if ("queryIntentActivities".equals(name)) {
-                        Xp.hook(m, queryIntentHook);
-                        queryCount++;
+                        queryCount += registerDefenseHook(m, ExceptionMode.DEFAULT, queryIntentHook);
                     } else if ("resolveActivity".equals(name)) {
-                        Xp.hook(m, resolveActivityHook);
-                        resolveCount++;
+                        resolveCount += registerDefenseHook(m, ExceptionMode.DEFAULT, resolveActivityHook);
                     }
                 }
-                int intentResolveCount = Xp.hookAllNamed(Intent.class, "resolveActivity", chain -> {
-                    Intent self = (chain.getThisObject() instanceof Intent)
-                            ? (Intent) chain.getThisObject()
-                            : null;
-                    if (shouldBlockIntentQuery(self)) {
-                        logOnce("PrivacyShield: BLOCKED Intent#resolveActivity for tracking SDK");
-                        return null;
-                    }
-                    return chain.proceed();
-                }).size();
 
                 if (pkgCount == 0 || appCount == 0 || pkgInfoCount == 0 || appInfoCount == 0
-                        || queryCount == 0 || resolveCount == 0 || intentResolveCount == 0) {
+                        || queryCount == 0 || resolveCount == 0) {
                     log("MISS: PrivacyShield partial hook (pkgs=" + pkgCount + ", apps=" + appCount
                             + ", pkgInfo=" + pkgInfoCount + ", appInfo=" + appInfoCount
-                            + ", query=" + queryCount + ", resolve=" + resolveCount
-                            + ", intentResolve=" + intentResolveCount + ")");
+                            + ", query=" + queryCount + ", resolve=" + resolveCount + ")");
                 }
                 logOnce("hook installed: PrivacyShield (App List Armor: pkgs=" + pkgCount
                         + ", apps=" + appCount + ", pkgInfo=" + pkgInfoCount
                         + ", appInfo=" + appInfoCount + ", query=" + queryCount
-                        + ", resolve=" + resolveCount + ", intentResolve=" + intentResolveCount + ")");
+                        + ", resolve=" + resolveCount + ")");
             } else {
                 log("MISS: android.app.ApplicationPackageManager not found");
             }
         } catch (Throwable t) {
             log("installPrivacyDefense FAILED: " + t);
         }
+        hookAllChecked(Intent.class, "resolveActivity", chain -> {
+            Intent self = (chain.getThisObject() instanceof Intent)
+                    ? (Intent) chain.getThisObject()
+                    : null;
+            if (shouldBlockIntentQuery(self)) {
+                logOnce("PrivacyShield: BLOCKED Intent#resolveActivity for tracking SDK");
+                return null;
+            }
+            return chain.proceed();
+        }, "PrivacyShield Intent#resolveActivity");
     }
     private void installClipboardDefense() {
         try {
@@ -430,12 +427,17 @@ public class YiCampusTarget extends SchoolTargetBase {
 
             Class<?> cpuUtilsCls = Xp.findClassIfExists("com.yunma.baseextend.curl.CpuUtils", cl);
             if (cpuUtilsCls != null) {
-                for (Method m : cpuUtilsCls.getDeclaredMethods()) {
+                int count = 0;
+                for (Method m : findDefenseMethods(cpuUtilsCls)) {
                     if (m.getReturnType() == String.class) {
-                        Xp.hook(m, chain -> "unknown");
+                        count += registerDefenseHook(m, ExceptionMode.DEFAULT, chain -> "unknown");
                     }
                 }
-                logOnce("hook installed: CpuUtils neutralized");
+                if (count > 0) {
+                    logOnce("hook installed: CpuUtils neutralized (" + count + ")");
+                }
+            } else {
+                log("MISS: com.yunma.baseextend.curl.CpuUtils not found");
             }
 
             hookFileInfoUtils(cl, "cn.hzjizhun.admin.util.FileInfoUtils", "JiZhun FileInfoUtils");
@@ -460,7 +462,9 @@ public class YiCampusTarget extends SchoolTargetBase {
 
             Class<?> cmdDlgCls = Xp.findClassIfExists("com.yunma.baseextend.widget.dialog.CommandDialog", cl);
             if (cmdDlgCls != null) {
-                hookAllMethodsNoop(cmdDlgCls, "show", "CommandDialog#show blocked");
+                hookAllChecked(cmdDlgCls, "show", chain -> null, "CommandDialog#show blocked");
+            } else {
+                log("MISS: com.yunma.baseextend.widget.dialog.CommandDialog not found");
             }
         } catch (Throwable t) {
             log("installBackdoorBlocker FAILED: " + t);
@@ -474,15 +478,14 @@ public class YiCampusTarget extends SchoolTargetBase {
             return;
         }
         int count = 0;
-        for (Method m : cls.getDeclaredMethods()) {
+        for (Method m : findDefenseMethods(cls)) {
             String name = m.getName();
             if ("readShellText".equals(name) || "readShellPath".equals(name)) {
                 final Object safeRet = m.getReturnType() == String.class ? "" : null;
-                Xp.hook(m, chain -> {
+                count += registerDefenseHook(m, ExceptionMode.DEFAULT, chain -> {
                     logOnce("BLOCKED " + label + "#" + name);
                     return safeRet;
                 });
-                count++;
             }
         }
         if (count > 0) {
@@ -505,12 +508,56 @@ public class YiCampusTarget extends SchoolTargetBase {
     }
 
     private void hookAllChecked(Class<?> clazz, String methodName, Hooker hooker, String label) {
-        int count = Xp.hookAllNamed(clazz, methodName, hooker).size();
+        int count = 0;
+        for (Method method : findDefenseMethods(clazz)) {
+            if (methodName.equals(method.getName())) {
+                count += registerDefenseHook(method, ExceptionMode.DEFAULT, hooker);
+            }
+        }
         if (count > 0) {
             logOnce("hook installed: " + label + " (" + count + ")");
         } else {
             log("MISS: " + label + " -> " + clazz.getName() + "#" + methodName + " not found");
         }
+    }
+
+    private Method[] findDefenseMethods(Class<?> owner) {
+        try {
+            return owner.getDeclaredMethods();
+        } catch (LinkageError | SecurityException e) {
+            log("defense hook discovery FAILED: " + owner.getName() + ": " + e);
+            return new Method[0];
+        }
+    }
+
+    private int registerDefenseHook(Method method, ExceptionMode mode, Hooker hooker) {
+        Runnable register = () -> Xp.hook(method, mode, hooker);
+        if (tryRegisterDefenseHook(method, register)) {
+            return 1;
+        }
+        failedDefenseHooks.put(method, register);
+        return 0;
+    }
+
+    private boolean tryRegisterDefenseHook(Method method, Runnable register) {
+        try {
+            register.run();
+            return true;
+        } catch (Throwable t) {
+            log("defense hook FAILED: " + method + ": " + t);
+            return false;
+        }
+    }
+
+    /** 仅在 App 就绪回调重试失败挂点，已经安装的重载不重复注册。 */
+    private synchronized void retryFailedDefenseHooks() {
+        failedDefenseHooks.entrySet().removeIf(entry -> {
+            if (!tryRegisterDefenseHook(entry.getKey(), entry.getValue())) {
+                return false;
+            }
+            log("defense hook installed on retry: " + entry.getKey());
+            return true;
+        });
     }
     private void installAdInitBlocker(ClassLoader cl) {
         try {
