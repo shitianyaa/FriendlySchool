@@ -12,18 +12,16 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 /**
  * 唯一的新 API 工具层：libxposed 现代 API（API 102）没有任何 XposedHelpers 等价物，
- * 本模块需要的反射查找、hook 包装、句柄登记都收在这一处。
+ * 本模块需要的反射查找、hook 包装都收在这一处。
  *
  * 设计约束（对应仓库纪律）：
  *   1) 只在这一层碰 io.github.libxposed.api，target 只调用这里的静态方法；
  *   2) findClassIfExists / findMethod 找不到时**不打印**，由调用点按原来的文案出声
- *      （保证「静默失效是头号敌人」这条落在有业务语义的地方，也保证日志行可逐字比对）；
- *   3) 每个 hook 句柄都登记，热重载时能一次性卸干净（API 102 的 onHotReloaded 用）。
+ *      （保证「静默失效是头号敌人」这条落在有业务语义的地方，也保证日志行可逐字比对）。
  */
 public final class Xp {
 
@@ -35,13 +33,9 @@ public final class Xp {
     /** 见 {@link #enableLogcatMirror()}；默认关，只有被加固壳吞日志的目标才开。 */
     private static volatile boolean logcatMirror = false;
 
-    private static final List<HookHandle> HOOKS =
-            Collections.synchronizedList(new ArrayList<HookHandle>());
-
     private Xp() {
     }
 
-    /** 入口类在**每次回调开头**都要绑一次：热重载换代后不能依赖 onModuleLoaded 被重放。 */
     public static void bind(XposedModule module) {
         MODULE = module;
     }
@@ -145,16 +139,12 @@ public final class Xp {
 
     /** 主动拒绝调用时用 PASSTHROUGH，让拒绝异常到达调用方而非回落原方法。 */
     public static HookHandle hook(Method method, ExceptionMode exceptionMode, Hooker hooker) {
-        HookHandle handle = module().hook(method).setExceptionMode(exceptionMode).intercept(hooker);
-        HOOKS.add(handle);
-        return handle;
+        return module().hook(method).setExceptionMode(exceptionMode).intercept(hooker);
     }
 
     /** 带 id 的 hook：同 id 在同一个方法上会原子替换（API 102）。 */
     public static HookHandle hook(Method method, String id, Hooker hooker) {
-        HookHandle handle = module().hook(method).setId(id).intercept(hooker);
-        HOOKS.add(handle);
-        return handle;
+        return module().hook(method).setId(id).intercept(hooker);
     }
 
     /**
@@ -180,9 +170,7 @@ public final class Xp {
             return out;
         }
         for (Constructor<?> c : cls.getDeclaredConstructors()) {
-            HookHandle handle = module().hook(c).intercept(hooker);
-            HOOKS.add(handle);
-            out.add(handle);
+            out.add(module().hook(c).intercept(hooker));
         }
         return out;
     }
@@ -256,58 +244,6 @@ public final class Xp {
             }
         }
         log("static field MISSING: " + cls.getName() + "#" + name);
-        return null;
-    }
-
-    // ------------------------------------------------------------ 句柄登记（热重载用）
-
-    public static List<HookHandle> handles() {
-        synchronized (HOOKS) {
-            return new ArrayList<HookHandle>(HOOKS);
-        }
-    }
-
-    public static int hookCount() {
-        return HOOKS.size();
-    }
-
-    /** 把本代挂上的 hook 全卸掉（热重载换代前调用），并清空登记。 */
-    public static void unhookAll() {
-        List<HookHandle> copy = handles();
-        HOOKS.clear();
-        for (HookHandle h : copy) {
-            try {
-                h.unhook();
-            } catch (Throwable t) {
-                log("unhook FAILED: " + t);
-            }
-        }
-    }
-
-    /**
-     * 从运行期取“能看见目标 App 类”的 ClassLoader。
-     *
-     * 热重载换代时这是唯一的可靠来源：旧代里通常只挂着几条**系统类**的 hook
-     * （Activity#onCreate、Application#attach/onCreate），它们的 ClassLoader 是 boot（null），
-     * 拿它去 findClass 就全是 ClassNotFoundException。
-     * （2026-10-01 真机实测：易校园换代后 210 个 hook 全部 ClassNotFoundException。）
-     *
-     * 实现：ActivityThread.currentApplication() → Application.getClassLoader()；
-     * 拿不到（非 App 进程、隐藏 API 变动、桌面 stub 环境）返回 null，
-     * 由调用点记录日志并退回旧句柄方案。
-     */
-    public static ClassLoader appClassLoaderFromRuntime() {
-        try {
-            Class<?> at = Class.forName("android.app.ActivityThread", false, null);
-            Method current = at.getDeclaredMethod("currentApplication");
-            current.setAccessible(true);
-            Object app = current.invoke(null);
-            if (app instanceof android.content.Context) {
-                return ((android.content.Context) app).getClassLoader();
-            }
-        } catch (Throwable t) {
-            // 正常降级路径：拿不到就返回 null
-        }
         return null;
     }
 

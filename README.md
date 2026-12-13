@@ -29,6 +29,8 @@
 
 **安装**：[下载 APK](https://github.com/Xposed-Modules-Repo/io.github.shitianyaa.friendlyschool/releases/latest)（官方模块收录仓，始终为最新版）→ 装好 APK → 在 LSPosed 里启用本模块 → 重启目标 App（目标已在模块里声明，通常无需手动挑选）。
 
+**更新模块后**，请强行停止目标 App 并重新打开。已运行的进程不会自动切换到新版模块。
+
 > 本仓 [Release](https://github.com/shitianyaa/FriendlySchool/releases) 同步一份同哈希镜像，可能滞后于官方仓；两者不一致时以官方仓为准。
 
 ## 兼容与版本
@@ -44,10 +46,10 @@
 | 应用 | 已分析 / 验证的版本 |
 |---|---|
 | 易校园 | 7.8.7–7.9.2 |
-| WakeUp 课程表 | 6.5.0–6.7.0（versionCode 540–560） |
+| WakeUp 课程表 | 6.5.0–6.7.0（versionCode 540–560）、6.8.2（572，仅启动和广告相关适配） |
 | JMComic3 | 2.1.11–2.1.15 |
 | 光影边框 | 3.4.5（versionCode 34500）、4.0.2+ |
-| 酷安 | 16.6.4（versionCode 2609291） |
+| 酷安 | 16.6.4（versionCode 2609291）、16.7.5（2612081，含帖子详情页独立广告卡） |
 | 人民日报 | 7.4.3.1–7.4.3.2（versionCode 7431–7432） |
 | 趣智校园 | 6.5.30（versionCode 680） |
 

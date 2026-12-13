@@ -18,8 +18,8 @@
 - `exceptionMode=protective`：hooker 抛异常时框架记日志并当没挂（不影响 App 稳定性）。
   Shell / ProcessBuilder / AssetShield 的主动拒绝 Hook 单独设为 `PASSTHROUGH`，
   让 `SecurityException` / `FileNotFoundException` 到达调用方；否则保护模式会吞掉拒绝并执行原方法。
-- `autoHotReload=true`：更新模块 APK 时自动热重载（API 102 特性）。
-  换代逻辑见 `FriendlySchoolHook#onHotReloading` / `#onHotReloaded`。
+
+更新模块后，彻底退出并重新打开目标应用，以加载新版模块。
 
 > **刻意不给 `module.prop` 写注释**：这份文件一旦解析失败，表现是"模块装了但静默不生效"，
 > 属于本仓库最忌讳的失败形态。所以让它与官方示例逐字同形，说明写在本文档里。

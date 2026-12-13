@@ -1416,8 +1416,6 @@ public class WakeUpTarget extends SchoolTargetBase {
         } catch (Throwable t) {
             log("V组安装失败，撤销本次已装的 " + installed.size() + " 条: " + t);
             for (int i = installed.size() - 1; i >= 0; i--) {
-                // 撤销只解绑 ART 上的 hook；Xp 的句柄登记表仍留这条死句柄，
-                // 热重载时再 unhook 一次是幂等的（FakeFramework 与 libxposed 均忽略）。
                 try {
                     installed.get(i).unhook();
                     log("V组已撤销第 " + (i + 1) + " 条");
