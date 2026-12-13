@@ -28,26 +28,10 @@ public final class HookContext {
 
     private volatile boolean appReadyHooked;
 
-    /**
-     * 换代语境标记：为 true 时进程里的 App **早就起来了**（热重载）——
-     * 这时候 Application.attach / onCreate 永远不会再来一次，
-     * 所以 {@link #onAppReady} 必须立刻回调一次，否则 App 侧那整批 hook 永远不会重装。
-     */
-    private final boolean appAlreadyReady;
-
     public HookContext(String packageName, String processName, ClassLoader classLoader) {
-        this(packageName, processName, classLoader, false);
-    }
-
-    /**
-     * @param appAlreadyReady 热重载换代时传 true（见字段说明）；普通注入传 false。
-     */
-    public HookContext(String packageName, String processName, ClassLoader classLoader,
-                       boolean appAlreadyReady) {
         this.packageName = packageName;
         this.processName = processName;
         this.classLoader = classLoader;
-        this.appAlreadyReady = appAlreadyReady;
     }
 
     /** 要等 App 自己装载完才能做的事。 */
@@ -67,6 +51,15 @@ public final class HookContext {
      * 原方法先执行（proceed），回调在之后 —— 与 legacy 的 afterHookedMethod 同相位。
      */
     public void onAppReady(final AppReady action) {
+        onAppReadyWithContext((cl, context) -> action.run(cl));
+    }
+
+    /** 在 attach 和 onCreate 之后传递宿主上下文。 */
+    public interface AppReadyWithContext {
+        void run(ClassLoader cl, Context context);
+    }
+
+    public void onAppReadyWithContext(final AppReadyWithContext action) {
         if (appReadyHooked) {
             return;
         }
@@ -81,7 +74,7 @@ public final class HookContext {
                 try {
                     ClassLoader cl = appClassLoader(chain.getArg(0));
                     if (cl != null) {
-                        action.run(cl);
+                        action.run(cl, (Context) chain.getArg(0));
                     }
                 } catch (Throwable t) {
                     Xp.log("onAppReady(attach) 回调失败: " + t);
@@ -99,7 +92,7 @@ public final class HookContext {
                 try {
                     ClassLoader cl = appClassLoader(chain.getThisObject());
                     if (cl != null) {
-                        action.run(cl);
+                        action.run(cl, (Context) chain.getThisObject());
                     }
                 } catch (Throwable t) {
                     Xp.log("onAppReady(onCreate) 回调失败: " + t);
@@ -107,16 +100,21 @@ public final class HookContext {
                 return result;
             });
         }
+    }
 
-        // 热重载换代：App 已经在跑，上面两个回调永远不会再触发 —— 立刻补一次，
-        // 不然目标 App 会静默地退化成“只剩立即挂的那几个 hook”。
-        if (appAlreadyReady) {
-            try {
-                Xp.log("onAppReady: 换代语境，立即补一次 App 就绪回调");
-                action.run(classLoader);
-            } catch (Throwable t) {
-                Xp.log("onAppReady(立即回调) 失败: " + t);
-            }
+    /**
+     * 拿 Application Context（ActivityThread.currentApplication()，boot classloader 反射，
+     * 不碰目标 App 类）。拿不到返回 null —— 调用方必须退回原方法并出声，不得静默降级。
+     */
+    public static Context currentApplication() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread", false, null);
+            java.lang.reflect.Method current = at.getDeclaredMethod("currentApplication");
+            current.setAccessible(true);
+            Object app = current.invoke(null);
+            return app instanceof android.content.Context ? (android.content.Context) app : null;
+        } catch (Throwable t) {
+            return null;
         }
     }
 

@@ -81,18 +81,20 @@ echo "        $ENTRY_CLASS extends XposedModule"
 rm -rf "$OUT"
 mkdir -p "$OUT\\classes" "$OUT\\res"
 
+"$JDK_W\\java.exe" -Dfile.encoding=UTF-8 "$MOD_W\\lib\\PrepareDexKit.java" "$OUT_W" "$BT_W" "$AJ_W" "$MOD_W\\lib\\dexkit.pro"
+
 echo "[1/7] javac -> class（$(find "$MOD/src" -name '*.java' | wc -l) 个源文件）"
 mapfile -t SRCS_W < <(find "$MOD/src" -name '*.java' -print0 | xargs -0 -n1 cygpath -w | sort)
 
 "$JAVAC" -J-Duser.language=en -J-Duser.country=US \
   -encoding UTF-8 -source 8 -target 8 -nowarn \
-  -cp "$AJ_W;$API_W" -d "$OUT_W\\classes" "${SRCS_W[@]}"
+  -cp "$AJ_W;$API_W;$OUT_W\\runtime.jar" -d "$OUT_W\\classes" "${SRCS_W[@]}"
 
 echo "[2/7] jar（d8 不接受目录）"
 "$JAR" cf "$OUT_W\\classes.jar" -C "$OUT_W\\classes" .
 
 echo "[3/7] d8 -> classes.dex（api-102.jar 只作 --lib，不进 dex）"
-"$D8" --min-api 26 --lib "$AJ_W" --lib "$API_W" --output "$OUT_W" "$OUT_W\\classes.jar"
+"$D8" --min-api 26 --lib "$AJ_W" --lib "$API_W" --output "$OUT_W" "$OUT_W\\classes.jar" "$OUT_W\\runtime.jar"
 
 echo "[4/7] aapt2 compile 资源（module_desc 字符串）"
 "$AAPT2" compile --dir "$RES_W" -o "$OUT_W\\res\\res.zip"
@@ -110,6 +112,10 @@ cp "$OUT_W\\base.apk" "$OUT_W\\unsigned.apk"
 ( cd "$MOD/meta" && "$AAPT" add "$OUT_W\\unsigned.apk" \
     META-INF/xposed/module.prop META-INF/xposed/scope.list META-INF/xposed/java_init.list >/dev/null )
 
+# 签名会删除 ZIP 目录项，只写入文件以保持原生库偏移。
+( cd "$OUT" && "$JAR" uf0 unsigned.apk lib/*/libdexkit.so )
+
+# Build Tools 34 不支持 -P 16，统一对齐未压缩条目，允许直接从 APK 加载原生库。
 echo "[7/7] zipalign + 签名"
 if [ ! -e "$KS_W" ]; then
   "$KEYTOOL" -genkeypair -keystore "$KS_W" -alias mod \
@@ -119,13 +125,14 @@ if [ ! -e "$KS_W" ]; then
 else
   echo "      复用已有 keystore: $KS_W"
 fi
-"$ZIPALIGN" -f -p 4 "$OUT_W\\unsigned.apk" "$OUT_W\\aligned.apk"
+"$ZIPALIGN" -f 16384 "$OUT_W\\unsigned.apk" "$OUT_W\\aligned.apk"
 "$APKSIGNER" sign --ks "$KS_W" --ks-pass pass:android \
   --key-pass pass:android --v2-signing-enabled true \
   --out "$OUT_W\\module.apk" "$OUT_W\\aligned.apk" >/dev/null
 
 echo
 echo "=== 构建期验证 ==="
+"$ZIPALIGN" -c 16384 "$OUT_W\\module.apk"
 "$APKSIGNER" verify --print-certs "$OUT_W\\module.apk" | head -3
 
 echo "-- APK 根目录下的 META-INF/xposed/（现代打包三件套）："

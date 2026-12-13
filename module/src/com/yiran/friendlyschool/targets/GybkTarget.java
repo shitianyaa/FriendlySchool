@@ -1,13 +1,19 @@
 package com.yiran.friendlyschool.targets;
 
+import android.content.Context;
+
 import com.yiran.friendlyschool.core.HookContext;
 import com.yiran.friendlyschool.core.SchoolTargetBase;
 import com.yiran.friendlyschool.core.Xp;
 
+import io.github.libxposed.api.XposedInterface.Hooker;
+
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -41,6 +47,9 @@ public class GybkTarget extends SchoolTargetBase {
 
     /** 避免同一进程重复挂载 hook；使用原子布尔替代非原子的 volatile 读改写（阿里规约 01-(七)17）。 */
     private static final AtomicBoolean HOOKS_INSTALLED = new AtomicBoolean(false);
+
+    // attach 与 onCreate 都会回调，只记录成功的挂点，允许后续补装。
+    private final Set<Method> installedMethods = new HashSet<>();
 
     /** 4.0.2+ 原生广告策略模型类名。 */
     private static final String CLS_AD_POLICY = "com.takeray.nativeapp.model.DomesticAdPolicy";
@@ -99,12 +108,8 @@ public class GybkTarget extends SchoolTargetBase {
             return;
         }
 
-        ctx.onAppReady(new HookContext.AppReady() {
-            @Override
-            public void run(ClassLoader cl) {
-                installAllHooks(cl);
-            }
-        });
+        ctx.onAppReadyWithContext((cl, context) -> installAllHooks(cl,
+                TARGET_PKG.equals(ctx.processName) ? context : null));
     }
 
     /**
@@ -112,7 +117,7 @@ public class GybkTarget extends SchoolTargetBase {
      *
      * @param cl 目标应用运行时 ClassLoader
      */
-    private void installAllHooks(ClassLoader cl) {
+    private synchronized void installAllHooks(ClassLoader cl, Context context) {
         if (cl == null) {
             log("hook FAILED: ClassLoader 为空");
             return;
@@ -123,6 +128,7 @@ public class GybkTarget extends SchoolTargetBase {
 
         if (policyClass != null) {
             installNativeAdPolicyHooks(policyClass);
+            if (context != null) installHomeBannerHook(cl, context);
         }
         if (legacySpClass != null) {
             installLegacyVipHooks(legacySpClass);
@@ -142,6 +148,36 @@ public class GybkTarget extends SchoolTargetBase {
     private void installNativeAdPolicyHooks(Class<?> policyClass) {
         hookBooleanMethod(policyClass, METHOD_POLICY_ALLOWED, "广告策略(allowed)");
         hookBooleanMethod(policyClass, METHOD_POLICY_MEMBER, "广告策略(member)");
+    }
+
+    private void hookOnce(Method method, Hooker hooker) {
+        if (!installedMethods.contains(method)) {
+            Xp.hook(method, hooker);
+            installedMethods.add(method);
+        }
+    }
+
+    private boolean bannerResolved;
+
+    private void installHomeBannerHook(ClassLoader cl, Context context) {
+        if (bannerResolved) return;
+        try {
+            Method carousel = GybkHomeBanner.resolve(context, cl);
+            if (carousel == null) {
+                bannerResolved = true;
+                logOnce("首页轮播暂无匹配，保留原行为");
+                return;
+            }
+            hookOnce(carousel, chain -> {
+                Object[] args = chain.getArgs().toArray();
+                args[0] = Collections.emptyList();
+                logOnce("hit: 首页轮播已收起");
+                return chain.proceed(args);
+            });
+            bannerResolved = true;
+        } catch (Throwable t) {
+            logOnce("首页轮播未适配: " + t);
+        }
     }
 
     /**
@@ -167,7 +203,7 @@ public class GybkTarget extends SchoolTargetBase {
                 if (!isBooleanReturnType(method.getReturnType())) {
                     continue;
                 }
-                Xp.hook(method, chain -> {
+                hookOnce(method, chain -> {
                     logOnce("hit: " + targetClass.getSimpleName() + "#" + methodName + " -> " + fixedValue);
                     return fixedValue;
                 });
@@ -177,7 +213,7 @@ public class GybkTarget extends SchoolTargetBase {
                 throw new NoSuchMethodException(targetClass.getName() + "#" + methodName);
             }
 
-            log("hook installed: " + label + " " + targetClass.getName()
+            logOnce("hook installed: " + label + " " + targetClass.getName()
                     + "#" + methodName + " (" + count + " overloads)");
         } catch (Throwable t) {
             log("hook FAILED: " + label + " " + targetClass.getName() + "#" + methodName + " : " + t);
@@ -206,7 +242,7 @@ public class GybkTarget extends SchoolTargetBase {
                 if (!METHOD_GET_ALL.equals(method.getName())) {
                     continue;
                 }
-                Xp.hook(method, chain -> {
+                hookOnce(method, chain -> {
                     Object result = chain.proceed();
                     try {
                         if (result instanceof Map) {
@@ -230,7 +266,7 @@ public class GybkTarget extends SchoolTargetBase {
                 throw new NoSuchMethodException(CLS_SP_PLUGIN + "#" + METHOD_GET_ALL);
             }
 
-            log("hook installed: 会员判定(读) " + CLS_SP_PLUGIN + "#" + METHOD_GET_ALL
+            logOnce("hook installed: 会员判定(读) " + CLS_SP_PLUGIN + "#" + METHOD_GET_ALL
                     + " (" + count + " overloads)");
         } catch (Throwable t) {
             log("hook FAILED: 会员判定(读) " + CLS_SP_PLUGIN + "#" + METHOD_GET_ALL + " : " + t);
@@ -250,7 +286,7 @@ public class GybkTarget extends SchoolTargetBase {
                         || method.getParameterTypes().length != SET_STRING_ARG_COUNT) {
                     continue;
                 }
-                Xp.hook(method, chain -> {
+                hookOnce(method, chain -> {
                     try {
                         List<Object> argList = chain.getArgs();
                         if (argList != null && argList.size() == SET_STRING_ARG_COUNT) {
@@ -276,7 +312,7 @@ public class GybkTarget extends SchoolTargetBase {
                 throw new NoSuchMethodException(CLS_SP_PLUGIN + "#" + METHOD_SET_STRING + "(String,String)");
             }
 
-            log("hook installed: 会员判定(写) " + CLS_SP_PLUGIN + "#" + METHOD_SET_STRING
+            logOnce("hook installed: 会员判定(写) " + CLS_SP_PLUGIN + "#" + METHOD_SET_STRING
                     + " (" + count + " overloads)");
         } catch (Throwable t) {
             log("hook FAILED: 会员判定(写) " + CLS_SP_PLUGIN + "#" + METHOD_SET_STRING + " : " + t);
@@ -301,7 +337,7 @@ public class GybkTarget extends SchoolTargetBase {
                 if (!METHOD_GET_REQUEST_DATA.equals(method.getName())) {
                     continue;
                 }
-                Xp.hook(method, chain -> {
+                hookOnce(method, chain -> {
                     logOnce("noop fl.saas getRequestData（裸 IP 配置/RCE 通道已断）");
                     return null;
                 });
@@ -312,7 +348,7 @@ public class GybkTarget extends SchoolTargetBase {
                 return;
             }
 
-            log("hook installed: fl.saas 配置 " + CLS_FL_CONFIG + "#" + METHOD_GET_REQUEST_DATA
+            logOnce("hook installed: fl.saas 配置 " + CLS_FL_CONFIG + "#" + METHOD_GET_REQUEST_DATA
                     + " (" + count + " overloads)");
         } catch (Throwable t) {
             log("hook FAILED: fl.saas 配置 " + CLS_FL_CONFIG + "#" + METHOD_GET_REQUEST_DATA + " : " + t);

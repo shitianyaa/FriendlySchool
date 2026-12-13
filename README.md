@@ -29,6 +29,8 @@
 
 **安装**：[下载 APK](https://github.com/Xposed-Modules-Repo/io.github.shitianyaa.friendlyschool/releases/latest)（官方模块收录仓，始终为最新版）→ 装好 APK → 在 LSPosed 里启用本模块 → 重启目标 App（目标已在模块里声明，通常无需手动挑选）。
 
+**更新模块后**，请强行停止目标 App 并重新打开。已运行的进程不会自动切换到新版模块。
+
 > 本仓 [Release](https://github.com/shitianyaa/FriendlySchool/releases) 同步一份同哈希镜像，可能滞后于官方仓；两者不一致时以官方仓为准。
 
 ## 兼容与版本
@@ -44,10 +46,10 @@
 | 应用 | 已分析 / 验证的版本 |
 |---|---|
 | 易校园 | 7.8.7–7.9.2 |
-| WakeUp 课程表 | 6.5.0–6.7.0（versionCode 540–560） |
+| WakeUp 课程表 | 6.5.0–6.7.0（versionCode 540–560）、6.8.2（572，仅启动和广告相关适配） |
 | JMComic3 | 2.1.11–2.1.15 |
 | 光影边框 | 3.4.5（versionCode 34500）、4.0.2+ |
-| 酷安 | 16.6.4（versionCode 2609291） |
+| 酷安 | 16.6.4（versionCode 2609291）、16.7.5（2612081，含帖子详情页独立广告卡） |
 | 人民日报 | 7.4.3.1–7.4.3.2（versionCode 7431–7432） |
 | 趣智校园 | 6.5.30（versionCode 680） |
 
@@ -145,7 +147,7 @@ FriendlySchool 仅供 Android、LSPosed 相关技术研究、学习交流及个�
 
 源码仓库：[shitianyaa/FriendlySchool](https://github.com/shitianyaa/FriendlySchool)。官方模块收录仓 [Xposed-Modules-Repo/io.github.shitianyaa.friendlyschool](https://github.com/Xposed-Modules-Repo/io.github.shitianyaa.friendlyschool) 用于说明与 APK Release，源码在个人仓库维护。
 
-构建不依赖 Gradle，使用 JDK 17 或以上、Android SDK Build Tools 34.0.0 与 Android 34 平台。
+构建不依赖 Gradle，使用 JDK 17 或以上、Android SDK Build Tools 34.0.0 与 Android 34 平台。构建脚本优先读取本机 Maven、Gradle 缓存中的 DexKit 等依赖。缓存缺失时需要通过 `curl` 访问 Maven Central，所有制品均按固定 SHA-256 校验。SDK Build Tools 内置的 R8 只裁剪 Kotlin 运行库。原生库打包和缓存策略见[依赖说明](module/lib/README.md)。
 
 ### Windows
 

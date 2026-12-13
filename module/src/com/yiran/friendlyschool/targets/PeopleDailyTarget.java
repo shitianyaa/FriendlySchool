@@ -76,7 +76,7 @@ public class PeopleDailyTarget extends SchoolTargetBase {
     /** 回执看门狗：LiveData 观察者被提前摘除时，兜底释放 in-flight 名额 */
     private static final long INFLIGHT_TIMEOUT_MS = 45 * 1000L;
 
-    // 按进程串行写盘；空闲后退出工作线程，避免热重载后永久持有旧模块。
+    // 按进程串行写盘，空闲后释放工作线程。
     private static final Executor PREFS_WRITER = new ThreadPoolExecutor(
             0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<Runnable>(), action -> {
                 Thread thread = new Thread(action, "FriendlySchool-PD-prefs");

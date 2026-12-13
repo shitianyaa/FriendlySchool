@@ -9,9 +9,6 @@ package com.yiran.friendlyschool.core;
  *   3) 在 {@code module/meta/META-INF/xposed/scope.list} 里加上它的包名
  *      （现代打包的静态作用域声明；构建脚本会核对代码与它一致）。
  * 构建脚本会把所有 .java 一起编译，不需要再改别的地方。
- *
- * 同时不需要为热重载另写清理代码：换代时框架会新建模块 classloader，
- * target 实例与静态标记都是新的（见 FriendlySchoolHook#onHotReloaded）。
  */
 public interface SchoolTarget {
 
