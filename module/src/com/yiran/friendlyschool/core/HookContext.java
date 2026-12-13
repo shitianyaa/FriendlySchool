@@ -67,6 +67,15 @@ public final class HookContext {
      * 原方法先执行（proceed），回调在之后 —— 与 legacy 的 afterHookedMethod 同相位。
      */
     public void onAppReady(final AppReady action) {
+        onAppReadyWithContext((cl, context) -> action.run(cl));
+    }
+
+    /** 热重载时没有 attach 入参，context 可能为空。 */
+    public interface AppReadyWithContext {
+        void run(ClassLoader cl, Context context);
+    }
+
+    public void onAppReadyWithContext(final AppReadyWithContext action) {
         if (appReadyHooked) {
             return;
         }
@@ -81,7 +90,7 @@ public final class HookContext {
                 try {
                     ClassLoader cl = appClassLoader(chain.getArg(0));
                     if (cl != null) {
-                        action.run(cl);
+                        action.run(cl, (Context) chain.getArg(0));
                     }
                 } catch (Throwable t) {
                     Xp.log("onAppReady(attach) 回调失败: " + t);
@@ -99,7 +108,7 @@ public final class HookContext {
                 try {
                     ClassLoader cl = appClassLoader(chain.getThisObject());
                     if (cl != null) {
-                        action.run(cl);
+                        action.run(cl, (Context) chain.getThisObject());
                     }
                 } catch (Throwable t) {
                     Xp.log("onAppReady(onCreate) 回调失败: " + t);
@@ -113,10 +122,26 @@ public final class HookContext {
         if (appAlreadyReady) {
             try {
                 Xp.log("onAppReady: 换代语境，立即补一次 App 就绪回调");
-                action.run(classLoader);
+                action.run(classLoader, currentApplication());
             } catch (Throwable t) {
                 Xp.log("onAppReady(立即回调) 失败: " + t);
             }
+        }
+    }
+
+    /**
+     * 拿 Application Context（ActivityThread.currentApplication()，boot classloader 反射，
+     * 不碰目标 App 类）。拿不到返回 null —— 调用方必须退回原方法并出声，不得静默降级。
+     */
+    public static Context currentApplication() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread", false, null);
+            java.lang.reflect.Method current = at.getDeclaredMethod("currentApplication");
+            current.setAccessible(true);
+            Object app = current.invoke(null);
+            return app instanceof android.content.Context ? (android.content.Context) app : null;
+        } catch (Throwable t) {
+            return null;
         }
     }
 

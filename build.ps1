@@ -76,11 +76,13 @@ if (Test-Path -LiteralPath $OUT) {
 New-Item -ItemType Directory -Path (Join-Path $OUT "classes") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OUT "res") -Force | Out-Null
 
+& (Join-Path $JDK "java.exe") "-Dfile.encoding=UTF-8" "$MOD\lib\PrepareDexKit.java" $OUT $BT $AJ "$MOD\lib\dexkit.pro"
+if ($LASTEXITCODE) { throw "DexKit 依赖准备失败" }
 $srcFiles = Get-ChildItem -Path (Join-Path $MOD "src") -Filter "*.java" -Recurse |
     Select-Object -ExpandProperty FullName | Sort-Object
 
 Write-Host "[1/7] javac -> class ($($srcFiles.Count) 个源文件)" -ForegroundColor Cyan
-& $JAVAC -encoding UTF-8 -source 8 -target 8 -nowarn -cp "$AJ;$API" -d "$OUT\classes" $srcFiles
+& $JAVAC -encoding UTF-8 -source 8 -target 8 -nowarn -cp "$AJ;$API;$OUT\runtime.jar" -d "$OUT\classes" $srcFiles
 if ($LASTEXITCODE -ne 0) { Write-Error "javac 编译失败"; exit 1 }
 
 Write-Host "[2/7] jar" -ForegroundColor Cyan
@@ -88,7 +90,7 @@ Write-Host "[2/7] jar" -ForegroundColor Cyan
 if ($LASTEXITCODE -ne 0) { Write-Error "jar 打包失败"; exit 1 }
 
 Write-Host "[3/7] d8 -> classes.dex（api-102.jar 只作 --lib，不进 dex）" -ForegroundColor Cyan
-& $D8 --min-api 26 --lib $AJ --lib $API --output $OUT "$OUT\classes.jar"
+& $D8 --min-api 26 --lib $AJ --lib $API --output $OUT "$OUT\classes.jar" "$OUT\runtime.jar"
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$OUT\classes.dex")) {
     Write-Error "d8 构建 classes.dex 失败"
     exit 1
@@ -119,6 +121,17 @@ try {
     Pop-Location
 }
 
+# 签名会删除 ZIP 目录项，只写入文件以保持原生库偏移。
+Push-Location $OUT
+try {
+    $libs = Get-ChildItem "lib/*/libdexkit.so" | Sort-Object FullName | ForEach-Object { "lib/$($_.Directory.Name)/libdexkit.so" }
+    & $JAR uf0 unsigned.apk @libs
+    if ($LASTEXITCODE) { throw "DexKit 原生库打包失败" }
+} finally {
+    Pop-Location
+}
+
+# Build Tools 34 不支持 -P 16，统一对齐未压缩条目，允许直接从 APK 加载原生库。
 Write-Host "[7/7] zipalign + 签名" -ForegroundColor Cyan
 if (-not (Test-Path -LiteralPath $KS)) {
     & $KEYTOOL -genkeypair -keystore $KS -alias mod -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=friendlyschool, O=local" 2>$null
@@ -127,12 +140,14 @@ if (-not (Test-Path -LiteralPath $KS)) {
     Write-Host "      复用已有 keystore: $KS"
 }
 
-& $ZIPALIGN -f -p 4 "$OUT\unsigned.apk" "$OUT\aligned.apk"
+& $ZIPALIGN -f 16384 "$OUT\unsigned.apk" "$OUT\aligned.apk"
 if ($LASTEXITCODE -ne 0) { Write-Error "zipalign 失败"; exit 1 }
 & $APKSIGNER sign --ks $KS --ks-pass pass:android --key-pass pass:android --v2-signing-enabled true --out "$OUT\module.apk" "$OUT\aligned.apk"
 if ($LASTEXITCODE -ne 0) { Write-Error "apksigner 签名失败"; exit 1 }
 
 Write-Host "`n=== 构建期验证 ===" -ForegroundColor Green
+& $ZIPALIGN -c 16384 "$OUT\module.apk"
+if ($LASTEXITCODE) { throw "签名后原生库未对齐" }
 & $APKSIGNER verify --print-certs "$OUT\module.apk" | Select-Object -First 3
 
 $apkEntries = & $JAR tf "$OUT\module.apk"

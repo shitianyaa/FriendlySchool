@@ -145,7 +145,7 @@ FriendlySchool 仅供 Android、LSPosed 相关技术研究、学习交流及个�
 
 源码仓库：[shitianyaa/FriendlySchool](https://github.com/shitianyaa/FriendlySchool)。官方模块收录仓 [Xposed-Modules-Repo/io.github.shitianyaa.friendlyschool](https://github.com/Xposed-Modules-Repo/io.github.shitianyaa.friendlyschool) 用于说明与 APK Release，源码在个人仓库维护。
 
-构建不依赖 Gradle，使用 JDK 17 或以上、Android SDK Build Tools 34.0.0 与 Android 34 平台。
+构建不依赖 Gradle，使用 JDK 17 或以上、Android SDK Build Tools 34.0.0 与 Android 34 平台。构建脚本优先读取本机 Maven、Gradle 缓存中的 DexKit 等依赖。缓存缺失时需要通过 `curl` 访问 Maven Central，所有制品均按固定 SHA-256 校验。SDK Build Tools 内置的 R8 只裁剪 Kotlin 运行库。原生库打包和缓存策略见[依赖说明](module/lib/README.md)。
 
 ### Windows
 

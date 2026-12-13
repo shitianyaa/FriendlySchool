@@ -132,16 +132,18 @@ mapfile -d '' -t SRCS < <(find "$MOD/src" -type f -name '*.java' -print0 | sort 
 rm -rf "$OUT"
 mkdir -p "$OUT/classes" "$OUT/res"
 
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" -Dfile.encoding=UTF-8 "$MOD/lib/PrepareDexKit.java" "$OUT" "$BT" "$AJ" "$MOD/lib/dexkit.pro"
+
 echo "[1/7] javac -> class（${#SRCS[@]} 个源文件）"
 "$JAVAC" -J-Duser.language=en -J-Duser.country=US \
   -encoding UTF-8 -source 8 -target 8 -nowarn \
-  -cp "$AJ:$API" -d "$OUT/classes" "${SRCS[@]}"
+  -cp "$AJ:$API:$OUT/runtime.jar" -d "$OUT/classes" "${SRCS[@]}"
 
 echo "[2/7] jar（d8 不接受目录）"
 "$JAR" cf "$OUT/classes.jar" -C "$OUT/classes" .
 
 echo "[3/7] d8 -> classes.dex（api-102.jar 只作 --lib，不进 dex）"
-"$D8" --min-api 26 --lib "$AJ" --lib "$API" --output "$OUT" "$OUT/classes.jar"
+"$D8" --min-api 26 --lib "$AJ" --lib "$API" --output "$OUT" "$OUT/classes.jar" "$OUT/runtime.jar"
 
 echo "[4/7] aapt2 compile 资源"
 "$AAPT2" compile --dir "$MOD/res" -o "$OUT/res/res.zip"
@@ -157,6 +159,10 @@ cp "$OUT/base.apk" "$OUT/unsigned.apk"
 ( cd "$MOD/meta" && "$AAPT" add "$OUT/unsigned.apk" \
   META-INF/xposed/module.prop META-INF/xposed/scope.list META-INF/xposed/java_init.list >/dev/null )
 
+# 签名会删除 ZIP 目录项，只写入文件以保持原生库偏移。
+( cd "$OUT" && "$JAR" uf0 unsigned.apk lib/*/libdexkit.so )
+
+# Build Tools 34 不支持 -P 16，统一对齐未压缩条目，允许直接从 APK 加载原生库。
 echo "[7/7] zipalign + 签名"
 if [ ! -e "$KS" ]; then
   [ -z "${KEYSTORE:-}" ] || fail "外部 KEYSTORE 已不可用，拒绝重新生成签名身份: $KS"
@@ -174,13 +180,13 @@ if [ ! -e "$KS" ]; then
 else
   echo "      复用已有 keystore: $KS"
 fi
-"$ZIPALIGN" -f -p 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+"$ZIPALIGN" -f 16384 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 "$APKSIGNER" sign "${SIGNING_ARGS[@]}" --v2-signing-enabled true \
   --out "$OUT/module.apk" "$OUT/aligned.apk"
 
 echo
 echo "=== 构建期验证 ==="
-"$ZIPALIGN" -c -p 4 "$OUT/module.apk"
+"$ZIPALIGN" -c 16384 "$OUT/module.apk"
 "$APKSIGNER" verify --print-certs "$OUT/module.apk"
 
 echo "-- APK 根目录下的 META-INF/xposed/（现代打包三件套）："
