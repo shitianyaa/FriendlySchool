@@ -1,0 +1,41 @@
+name: Telegram 发布通知
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已有 Release 标签，如 v2.5.3（留空使用最新正式版）'
+        required: false
+        type: string
+      send:
+        description: '发送到 @FriendlySchoolRelease（不勾选只预览，重复发送会产生新消息）'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    if: >-
+      github.repository == 'shitianyaa/FriendlySchool' &&
+      ((github.event_name == 'release' && !github.event.release.prerelease && !github.event.release.draft) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: 读取个人仓 Release 并生成频道消息
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          SEND: ${{ github.event_name == 'release' || inputs.send }}
+          TELEGRAM_BOT_TOKEN: ${{ (github.event_name == 'release' || inputs.send) && secrets.TELEGRAM_BOT_TOKEN || '' }}
+        run: python3 .github/scripts/telegram_release.py
