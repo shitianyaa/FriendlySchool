@@ -426,12 +426,42 @@ public class WakeUpTarget extends SchoolTargetBase {
     /** 原来只从 attach 进来一次；合并后 attach/onCreate 两条路径都会回调，这里用原子标记保证幂等。 */
     private final AtomicBoolean appHooksInstalled = new AtomicBoolean(false);
 
+    private void installSplashGate(ClassLoader cl) {
+        String legacy = APP + "aaa.utils.OooOOOO";
+        if (Xp.findMethod(Xp.findClassIfExists(legacy, cl), "OooO0OO") != null) {
+            hookFalse(cl, legacy, "OooO0OO", "开屏广告");
+            return;
+        }
+        // 6.8.2 的混淆短名可能复用，仅处理启动页选择 showAd 的调用。
+        try {
+            Class<?> owner = Xp.findClass("o0OOo000.OooO0OO", cl);
+            java.lang.reflect.Method gate = owner.getDeclaredMethod("OooO0OO");
+            if (gate.getReturnType() != boolean.class
+                    || !java.lang.reflect.Modifier.isStatic(gate.getModifiers())) {
+                log("开屏广告判断签名不匹配，保留原行为");
+                return;
+            }
+            Xp.hook(gate, chain -> {
+                for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                    if ((APP + "SplashActivity").equals(frame.getClassName())
+                            && "o0OO00O".equals(frame.getMethodName())) {
+                        logOnce("gate 开屏广告 -> false (SplashActivity.o0OO00O)");
+                        return Boolean.FALSE;
+                    }
+                }
+                return chain.proceed();
+            });
+        } catch (Throwable t) {
+            log("hook FAILED: 开屏广告 " + t);
+        }
+    }
+
     private void installAppHooks(ClassLoader cl) {
         if (!appHooksInstalled.compareAndSet(false, true)) {
             return;
         }
         // E1 开屏广告：SplashActivity 检查 !OooO0OO() 时走它自带的 "not showAd,jumpMainPage" 分支。
-        hookFalse(cl, APP + "aaa.utils.OooOOOO", "OooO0OO", "开屏广告");
+        installSplashGate(cl);
 
         // E2 热启动插播广告：aaa.utils.OooOO0$OooO00o 用它决定是否拉起 ResumeSplashActivity。
         hookFalse(cl, APP + "aaa.utils.OooOOOO", "OooO00o", "插播广告");

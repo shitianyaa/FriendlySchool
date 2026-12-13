@@ -4,6 +4,10 @@ import com.yiran.friendlyschool.core.HookContext;
 import com.yiran.friendlyschool.core.SchoolTargetBase;
 import com.yiran.friendlyschool.core.Xp;
 
+import android.app.Activity;
+import android.view.View;
+import android.view.ViewGroup;
+
 import java.lang.reflect.Method;
 import java.util.Collections;
 import java.util.HashMap;
@@ -70,6 +74,7 @@ public class CoolApkTarget extends SchoolTargetBase {
     private static volatile Class<?> ADS_CLASS;
 
     /** attach 时可能尚未解密，onCreate 只重试未安装的方法。 */
+    private ClassLoader installedLoader;
     private final Set<Method> installedMethods = new HashSet<Method>();
 
     /** 内嵌开屏按 Fragment 实例去重：PENDING/SENT 时不重复投递结束信号。 */
@@ -91,6 +96,10 @@ public class CoolApkTarget extends SchoolTargetBase {
 
     @Override
     public void install(final HookContext ctx) {
+        // 信鸽推送服务不承载酷安界面。
+        if ((TARGET_PKG + ":xg_vip_service").equals(ctx.processName)) {
+            return;
+        }
         log("install 被调用（sponsor 输入/输出过滤，其余广告链路观测）pkg=" + ctx.packageName);
         ctx.onAppReady(new HookContext.AppReady() {
             @Override
@@ -103,49 +112,110 @@ public class CoolApkTarget extends SchoolTargetBase {
     // ------------------------------------------------------------ 观测层安装
 
     private synchronized void observe(ClassLoader cl) {
+        if (cl == installedLoader) {
+            return;
+        }
         ADS_CLASS = Xp.findClassIfExists(C_ADS_MODEL, cl);
+        // 使用非短路与，某个挂点缺失时仍继续安装其余挂点。
+        boolean complete = ADS_CLASS != null;
         log("=== 观测层安装开始 === Ads 实体类=" + (ADS_CLASS == null ? "未找到" : ADS_CLASS.getName()));
 
         log("--- 开屏 ---");
         log("--- 开屏（Activity 浮层 + MainActivity 内嵌 Fragment，两条宿主路径都覆盖）---");
-        blockActivity(cl, C_SPLASH_ACT, "开屏Activity");
-        blockActivity(cl, C_AT_SPLASH_ACT, "AnyThink开屏Activity");
+        complete &= blockActivity(cl, C_SPLASH_ACT, "开屏Activity");
+        complete &= blockActivity(cl, C_AT_SPLASH_ACT, "AnyThink开屏Activity");
         // MainActivity 宿主路径：SplashAdFragment 起完生命周期后，喂宿主自己的 dismiss 信号。
-        suppressEmbeddedSplash(cl, C_SPLASH_FRAGMENT, "SplashAdFragment");
-        obs(cl, C_SPLASH_LOADER, M_058F, "SplashAdLoader.֏");
-        obs(cl, C_SPLASH_LOADER, M_05EF, "SplashAdLoader.ׯ");
-        obs(cl, C_SPLASH_LOADER, M_0620, "SplashAdLoader.ؠ");
-        obs(cl, C_SPLASH_LOADER, M_0780, "SplashAdLoader.ހ");
-        obs(cl, C_SPLASH_LOADER, M_0781, "SplashAdLoader.ށ");
-        obs(cl, C_SPLASH_LOADER, M_0782, "SplashAdLoader.ނ");
+        complete &= suppressEmbeddedSplash(cl, C_SPLASH_FRAGMENT, "SplashAdFragment");
+        complete &= installDetailAdFilter(cl);
+        complete &= obs(cl, C_SPLASH_LOADER, M_058F, "SplashAdLoader.֏");
+        complete &= obs(cl, C_SPLASH_LOADER, M_05EF, "SplashAdLoader.ׯ");
+        complete &= obs(cl, C_SPLASH_LOADER, M_0620, "SplashAdLoader.ؠ");
+        complete &= obs(cl, C_SPLASH_LOADER, M_0780, "SplashAdLoader.ހ");
+        complete &= obs(cl, C_SPLASH_LOADER, M_0781, "SplashAdLoader.ށ");
+        complete &= obs(cl, C_SPLASH_LOADER, M_0782, "SplashAdLoader.ނ");
 
         log("--- 调度 / SDK 开关 ---");
-        obs(cl, C_SDK_UTILS, M_052A, "SdkManagerUtils.Ԫ");
-        obs(cl, C_SDK_UTILS, M_052B, "SdkManagerUtils.ԫ");
-        obs(cl, C_SCOPE_MGR, M_052E, "ScopeAdManager.Ԯ");
-        obs(cl, C_SCOPE_MGR, M_058F, "ScopeAdManager.֏");
-        obs(cl, C_SCOPE_MGR, M_05EF, "ScopeAdManager.ׯ");
-        obs(cl, C_LOADER_FACTORY, M_0528, "AdLoaderFactory.Ԩ");
+        complete &= obs(cl, C_SDK_UTILS, M_052A, "SdkManagerUtils.Ԫ");
+        complete &= obs(cl, C_SDK_UTILS, M_052B, "SdkManagerUtils.ԫ");
+        complete &= obs(cl, C_SCOPE_MGR, M_052E, "ScopeAdManager.Ԯ");
+        complete &= obs(cl, C_SCOPE_MGR, M_058F, "ScopeAdManager.֏");
+        complete &= obs(cl, C_SCOPE_MGR, M_05EF, "ScopeAdManager.ׯ");
+        complete &= obs(cl, C_LOADER_FACTORY, M_0528, "AdLoaderFactory.Ԩ");
 
         log("--- 列表处理（治本层：过滤 sponsor）---");
-        filterSponsors(cl, C_ENTITY_AD, M_037F, "EntityAdHelper.Ϳ");
-        filterSponsors(cl, C_INTERSTITIAL, M_037F, "EntityInterstitialAdHelper.Ϳ");
+        complete &= filterSponsors(cl, C_ENTITY_AD, M_037F, "EntityAdHelper.Ϳ");
+        complete &= filterSponsors(cl, C_INTERSTITIAL, M_037F, "EntityInterstitialAdHelper.Ϳ");
 
         log("--- 广告插入（日志证明：广告卡是 arg0 直接传入，不过列表）---");
-        obs(cl, C_DELAY_AD, M_05EF, "EntityDelayLoadADHelper.ׯ");
-        obs(cl, C_DELAY_AD, M_0620, "EntityDelayLoadADHelper.ؠ");
-        obs(cl, C_DELAY_AD, M_0588, "EntityDelayLoadADHelper.ֈ");
-        obs(cl, C_DELAY_AD, M_058F, "EntityDelayLoadADHelper.֏");
-        obs(cl, C_DELAY_AD, M_0781, "EntityDelayLoadADHelper.ށ");
-        noopSponsor(cl, C_DELAY_AD, M_0780, "EntityDelayLoadADHelper.ހ");
+        complete &= obs(cl, C_DELAY_AD, M_05EF, "EntityDelayLoadADHelper.ׯ");
+        complete &= obs(cl, C_DELAY_AD, M_0620, "EntityDelayLoadADHelper.ؠ");
+        complete &= obs(cl, C_DELAY_AD, M_0588, "EntityDelayLoadADHelper.ֈ");
+        complete &= obs(cl, C_DELAY_AD, M_058F, "EntityDelayLoadADHelper.֏");
+        complete &= obs(cl, C_DELAY_AD, M_0781, "EntityDelayLoadADHelper.ށ");
+        complete &= noopSponsor(cl, C_DELAY_AD, M_0780, "EntityDelayLoadADHelper.ހ");
 
         log("--- UI 层插入 ---");
-        obs(cl, C_DELAY_AD, M_0528, "EntityDelayLoadADHelper.Ԩ");
-        obs(cl, C_DELAY_AD, M_052D, "EntityDelayLoadADHelper.ԭ");
-        obs(cl, C_DELAY_AD, M_052E, "EntityDelayLoadADHelper.Ԯ");
-        noopSponsor(cl, C_DELAY_AD, M_052C, "EntityDelayLoadADHelper.Ԭ");
+        complete &= obs(cl, C_DELAY_AD, M_0528, "EntityDelayLoadADHelper.Ԩ");
+        complete &= obs(cl, C_DELAY_AD, M_052D, "EntityDelayLoadADHelper.ԭ");
+        complete &= obs(cl, C_DELAY_AD, M_052E, "EntityDelayLoadADHelper.Ԯ");
+        complete &= noopSponsor(cl, C_DELAY_AD, M_052C, "EntityDelayLoadADHelper.Ԭ");
 
+        installedLoader = complete ? cl : null;
         log("=== 观测层安装结束 ===");
+    }
+
+    private boolean installDetailAdFilter(ClassLoader cl) {
+        try {
+            Class<?> detail = Xp.findClass(TARGET_PKG + ".view.feed.FeedDetailActivityV8", cl);
+            Method create = Xp.findMethod(detail, "onCreate", android.os.Bundle.class);
+            if (create == null) {
+                log("详情页未找到 onCreate");
+                return false;
+            }
+            if (installedMethods.contains(create)) {
+                return true;
+            }
+            Xp.hook(create, chain -> {
+                Object result = chain.proceed();
+                if (chain.getThisObject().getClass() == detail) {
+                    Activity page = (Activity) chain.getThisObject();
+                    int adId = page.getResources().getIdentifier("ad_container", "id", TARGET_PKG);
+                    View root = page.getWindow().getDecorView();
+                    if (adId != 0) {
+                        // 广告在正文之后异步插入，列表滚动后也可能重新绑定。
+                        root.getViewTreeObserver().addOnGlobalLayoutListener(
+                                () -> collapseDetailAd(root, adId));
+                    }
+                }
+                return result;
+            });
+            installedMethods.add(create);
+            return true;
+        } catch (Throwable t) {
+            log("详情页广告挂载失败: " + t);
+            return false;
+        }
+    }
+
+    private void collapseDetailAd(View root, int adId) {
+        View ad = root.findViewById(adId);
+        if (ad == null || !(ad.getParent() instanceof ViewGroup)) {
+            return;
+        }
+        ViewGroup card = (ViewGroup) ad.getParent();
+        if (card.getChildCount() != 1
+                || !(TARGET_PKG + ".design.CoolapkCardView").equals(card.getClass().getName())) {
+            return;
+        }
+        ViewGroup.LayoutParams params = card.getLayoutParams();
+        if (params != null && params.height != 0) {
+            params.height = 0;
+            card.setLayoutParams(params);
+            logOnce("hit: 收起详情页独立广告卡");
+        }
+        if (card.getVisibility() != View.GONE) {
+            card.setVisibility(View.GONE);
+        }
     }
 
     /**
@@ -154,12 +224,12 @@ public class CoolApkTarget extends SchoolTargetBase {
      * 行为保证：{@code proceed()} 的结果原样返回；记录过程中的任何异常都吞掉。
      * 仅观察参数和返回值；原方法异常继续交给调用方。
      */
-    private void obs(final ClassLoader cl, final String className, final String methodName, final String label) {
+    private boolean obs(final ClassLoader cl, final String className, final String methodName, final String label) {
         try {
             Class<?> cls = Xp.findClassIfExists(className, cl);
             if (cls == null) {
                 log("obs MISS: " + label + " —— 类不存在");
-                return;
+                return false;
             }
             int count = 0;
             for (Method method : cls.getDeclaredMethods()) {
@@ -193,11 +263,14 @@ public class CoolApkTarget extends SchoolTargetBase {
             }
             if (count == 0) {
                 log("obs MISS: " + label + " —— 方法不存在（名字或签名变了）");
+                return false;
             } else {
                 log("obs OK: " + label + " (" + count + " 个重载)");
             }
+            return true;
         } catch (Throwable t) {
             log("obs FAILED: " + label + " : " + t);
+            return false;
         }
     }
 
@@ -228,13 +301,13 @@ public class CoolApkTarget extends SchoolTargetBase {
      * 回复列表（{@code feedDetailReplySponsorCard}）的列表由 HolderItem 组成，
      * 那一路本次未命中，断开后是否留白仍需真机肉眼核验。
      */
-    private synchronized void noopSponsor(final ClassLoader cl, final String className,
+    private synchronized boolean noopSponsor(final ClassLoader cl, final String className,
                                           final String methodName, final String label) {
         try {
             Class<?> cls = Xp.findClassIfExists(className, cl);
             if (cls == null) {
                 log("noopSponsor MISS: " + label + " —— 类不存在");
-                return;
+                return false;
             }
             int count = 0;
             for (Method method : cls.getDeclaredMethods()) {
@@ -267,11 +340,14 @@ public class CoolApkTarget extends SchoolTargetBase {
             }
             if (count == 0) {
                 log("noopSponsor MISS: " + label + " —— 方法不存在");
+                return false;
             } else {
                 log("noopSponsor OK: " + label + " (" + count + " 个重载) —— 仅 sponsor 卡断开插入");
             }
+            return true;
         } catch (Throwable t) {
             log("noopSponsor FAILED: " + label + " : " + t);
+            return false;
         }
     }
 
@@ -308,13 +384,13 @@ public class CoolApkTarget extends SchoolTargetBase {
      * （先 proceed 再发原生 finish 信号、只在确为已添加的 Fragment 上动作、
      * 按 Fragment 实例去重）落地，但不引入其完整决策观测与诊断台账。
      */
-    private synchronized void suppressEmbeddedSplash(final ClassLoader cl, final String className,
+    private synchronized boolean suppressEmbeddedSplash(final ClassLoader cl, final String className,
                                                      final String label) {
         try {
             Class<?> cls = Xp.findClassIfExists(className, cl);
             if (cls == null) {
                 log("suppressEmbeddedSplash MISS: " + label + " —— 类不存在");
-                return;
+                return false;
             }
             // 优先 onViewCreated（系统弹窗令宿主 paused 时仍会跑）；退而求其次 onResume。
             Method lifecycle = Xp.findMethod(cls, "onViewCreated", android.view.View.class, android.os.Bundle.class);
@@ -325,10 +401,10 @@ public class CoolApkTarget extends SchoolTargetBase {
             }
             if (lifecycle == null) {
                 log("suppressEmbeddedSplash MISS: " + label + " —— 无 onViewCreated/onResume");
-                return;
+                return false;
             }
             if (installedMethods.contains(lifecycle)) {
-                return;
+                return true;
             }
             final Class<?> fragmentType = cls;
             Xp.hook(lifecycle, chain -> {
@@ -350,8 +426,10 @@ public class CoolApkTarget extends SchoolTargetBase {
             });
             installedMethods.add(lifecycle);
             log("suppressEmbeddedSplash OK: " + label + " —— 在 " + lifecycleName + " 后发宿主原生结束信号");
+            return true;
         } catch (Throwable t) {
             log("suppressEmbeddedSplash FAILED: " + label + " : " + t);
+            return false;
         }
     }
 
@@ -417,22 +495,22 @@ public class CoolApkTarget extends SchoolTargetBase {
      * 跳过原方法就等于跳过 {@code super.onCreate()}。所以顺序必须是
      * {@code proceed()} → {@code finish()}：框架初始化完成，界面还没绘制就被结束。
      */
-    private synchronized void blockActivity(final ClassLoader cl, final String className, final String label) {
+    private synchronized boolean blockActivity(final ClassLoader cl, final String className, final String label) {
         try {
             Class<?> cls = Xp.findClassIfExists(className, cl);
             if (cls == null) {
                 log("blockActivity MISS: " + label + " —— 类不存在");
-                return;
+                return false;
             }
             Method onCreate = Xp.findMethod(cls, "onCreate", android.os.Bundle.class);
             if (onCreate == null) {
                 log("blockActivity MISS: " + label + " —— onCreate(Bundle) 不存在");
-                return;
+                return false;
             }
             // 两个目标可能共享同一个父方法，必须在方法去重前登记各自的类。
             blockedActivities.add(cls);
             if (installedMethods.contains(onCreate)) {
-                return;
+                return true;
             }
             Xp.hook(onCreate, chain -> {
                 try {
@@ -455,8 +533,10 @@ public class CoolApkTarget extends SchoolTargetBase {
             });
             installedMethods.add(onCreate);
             log("blockActivity OK: " + label + " —— onCreate 后立即 finish");
+            return true;
         } catch (Throwable t) {
             log("blockActivity FAILED: " + label + " : " + t);
+            return false;
         }
     }
 
@@ -465,21 +545,21 @@ public class CoolApkTarget extends SchoolTargetBase {
      * 先过滤输入，再过滤输出；内部广告回调仍可能运行，展示效果需独立核验。
      * 只匹配已测绘的 (List, boolean) 签名，不改变无关重载。
      */
-    private synchronized void filterSponsors(final ClassLoader cl, final String className,
+    private synchronized boolean filterSponsors(final ClassLoader cl, final String className,
                                              final String methodName, final String label) {
         try {
             Class<?> cls = Xp.findClassIfExists(className, cl);
             if (cls == null) {
                 log("filter MISS: " + label + " —— 类不存在");
-                return;
+                return false;
             }
             Method method = Xp.findMethod(cls, methodName, List.class, boolean.class);
             if (method == null || !List.class.isAssignableFrom(method.getReturnType())) {
                 log("filter MISS: " + label + " —— (List, boolean) -> List 签名不存在");
-                return;
+                return false;
             }
             if (installedMethods.contains(method)) {
-                return;
+                return true;
             }
             Xp.hook(method, chain -> {
                 Object[] args = chain.getArgs().toArray();
@@ -503,8 +583,10 @@ public class CoolApkTarget extends SchoolTargetBase {
             });
             installedMethods.add(method);
             log("filter OK: " + label + " (List, boolean) -> List");
+            return true;
         } catch (Throwable t) {
             log("filter FAILED: " + label + " : " + t);
+            return false;
         }
     }
 
