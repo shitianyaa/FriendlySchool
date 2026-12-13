@@ -5,10 +5,15 @@ import com.yiran.friendlyschool.core.SchoolTargetBase;
 import com.yiran.friendlyschool.core.Xp;
 
 import android.app.Activity;
+import android.content.Context;
+import android.content.ContextWrapper;
 import android.view.View;
 import android.view.ViewGroup;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -32,14 +37,10 @@ public class CoolApkTarget extends SchoolTargetBase {
     private static final int MAX_CALLS_PER_METHOD = 12;
 
     // ---- 混淆方法名（unicode 转义字面量）----
-    /** Ϳ */ private static final String M_037F = "\u037f";
     /** Ԩ */ private static final String M_0528 = "\u0528";
     /** Ԫ */ private static final String M_052A = "\u052a";
     /** ԫ */ private static final String M_052B = "\u052b";
-    /** Ԭ */ private static final String M_052C = "\u052c";
-    /** ԭ */ private static final String M_052D = "\u052d";
     /** Ԯ */ private static final String M_052E = "\u052e";
-    /** ֈ */ private static final String M_0588 = "\u0588";
     /** ֏ */ private static final String M_058F = "\u058f";
     /** ׯ */ private static final String M_05EF = "\u05ef";
     /** ؠ */ private static final String M_0620 = "\u0620";
@@ -143,22 +144,12 @@ public class CoolApkTarget extends SchoolTargetBase {
         complete &= obs(cl, C_LOADER_FACTORY, M_0528, "AdLoaderFactory.Ԩ");
 
         log("--- 列表处理（治本层：过滤 sponsor）---");
-        complete &= filterSponsors(cl, C_ENTITY_AD, M_037F, "EntityAdHelper.Ϳ");
-        complete &= filterSponsors(cl, C_INTERSTITIAL, M_037F, "EntityInterstitialAdHelper.Ϳ");
+        complete &= filterSponsors(cl, C_ENTITY_AD, "EntityAdHelper");
+        complete &= filterSponsors(cl, C_INTERSTITIAL, "EntityInterstitialAdHelper");
 
-        log("--- 广告插入（日志证明：广告卡是 arg0 直接传入，不过列表）---");
-        complete &= obs(cl, C_DELAY_AD, M_05EF, "EntityDelayLoadADHelper.ׯ");
-        complete &= obs(cl, C_DELAY_AD, M_0620, "EntityDelayLoadADHelper.ؠ");
-        complete &= obs(cl, C_DELAY_AD, M_0588, "EntityDelayLoadADHelper.ֈ");
-        complete &= obs(cl, C_DELAY_AD, M_058F, "EntityDelayLoadADHelper.֏");
-        complete &= obs(cl, C_DELAY_AD, M_0781, "EntityDelayLoadADHelper.ށ");
-        complete &= noopSponsor(cl, C_DELAY_AD, M_0780, "EntityDelayLoadADHelper.ހ");
-
-        log("--- UI 层插入 ---");
-        complete &= obs(cl, C_DELAY_AD, M_0528, "EntityDelayLoadADHelper.Ԩ");
-        complete &= obs(cl, C_DELAY_AD, M_052D, "EntityDelayLoadADHelper.ԭ");
-        complete &= obs(cl, C_DELAY_AD, M_052E, "EntityDelayLoadADHelper.Ԯ");
-        complete &= noopSponsor(cl, C_DELAY_AD, M_052C, "EntityDelayLoadADHelper.Ԭ");
+        // 列表插入方法的混淆名会被静态辅助方法复用，只按完整签名注册。
+        complete &= noopSponsor(cl, false);
+        complete &= noopSponsor(cl, true);
 
         installedLoader = complete ? cl : null;
         log("=== 观测层安装结束 ===");
@@ -182,6 +173,7 @@ public class CoolApkTarget extends SchoolTargetBase {
                     int adId = page.getResources().getIdentifier("ad_container", "id", TARGET_PKG);
                     View root = page.getWindow().getDecorView();
                     if (adId != 0) {
+                        installDetailBinding(cl, detail, adId);
                         // 广告在正文之后异步插入，列表滚动后也可能重新绑定。
                         root.getViewTreeObserver().addOnGlobalLayoutListener(
                                 () -> collapseDetailAd(root, adId));
@@ -197,16 +189,79 @@ public class CoolApkTarget extends SchoolTargetBase {
         }
     }
 
+    private boolean bindingLookupStarted;
+
+    /** 在详情页首次创建广告 Holder 时识别其绑定入口，不依赖混淆后的类名和方法名。 */
+    private synchronized void installDetailBinding(ClassLoader cl, Class<?> detail, int adId) {
+        if (bindingLookupStarted) return;
+        try {
+            Class<?> adapter = Xp.findClass("androidx.recyclerview.widget.RecyclerView$Adapter", cl);
+            Class<?> holder = Xp.findClass("androidx.recyclerview.widget.RecyclerView$ViewHolder", cl);
+            Method create = adapter.getDeclaredMethod("createViewHolder", ViewGroup.class, int.class);
+            Field item = holder.getField("itemView");
+            Xp.hook(create, chain -> {
+                Object result = chain.proceed();
+                try {
+                    if (result != null && result.getClass().getName().startsWith(TARGET_PKG + ".view.ad.")
+                            && isDetailCard(item.get(result), detail, adId)) {
+                        hookDetailBinder(result.getClass(), item, detail, adId);
+                    }
+                } catch (Throwable t) {
+                    logOnce("详情页广告识别失败: " + t);
+                }
+                return result;
+            });
+            installedMethods.add(create);
+            bindingLookupStarted = true;
+        } catch (Throwable t) {
+            logOnce("详情页广告绑定入口不可用: " + t);
+        }
+    }
+
+    private synchronized void hookDetailBinder(Class<?> holder, Field item, Class<?> detail, int adId) {
+        Method bind = uniqueInstanceMethod(holder, void.class, Object.class);
+        if (bind == null) {
+            logOnce("详情页广告绑定无唯一签名");
+            return;
+        }
+        if (installedMethods.contains(bind)) return;
+        Xp.hook(bind, chain -> {
+            Object card = item.get(chain.getThisObject());
+            if (!isDetailCard(card, detail, adId)) return chain.proceed();
+            collapseCard((ViewGroup) card);
+            logOnce("hit: 跳过详情页独立广告绑定");
+            return null;
+        });
+        installedMethods.add(bind);
+    }
+
+    private static boolean isDetailCard(Object item, Class<?> detail, int adId) {
+        if (!(item instanceof ViewGroup)) return false;
+        ViewGroup card = (ViewGroup) item;
+        if (!isAdCard(card, adId)) return false;
+        Context context = card.getContext();
+        while (context instanceof ContextWrapper) {
+            if (detail.isInstance(context)) return true;
+            Context base = ((ContextWrapper) context).getBaseContext();
+            if (base == context) break;
+            context = base;
+        }
+        return false;
+    }
+
+    private static boolean isAdCard(ViewGroup card, int adId) {
+        return card.getChildCount() == 1 && card.getChildAt(0).getId() == adId
+                && (TARGET_PKG + ".design.CoolapkCardView").equals(card.getClass().getName());
+    }
+
     private void collapseDetailAd(View root, int adId) {
         View ad = root.findViewById(adId);
-        if (ad == null || !(ad.getParent() instanceof ViewGroup)) {
-            return;
-        }
+        if (ad == null || !(ad.getParent() instanceof ViewGroup)) return;
         ViewGroup card = (ViewGroup) ad.getParent();
-        if (card.getChildCount() != 1
-                || !(TARGET_PKG + ".design.CoolapkCardView").equals(card.getClass().getName())) {
-            return;
-        }
+        if (isAdCard(card, adId)) collapseCard(card);
+    }
+
+    private void collapseCard(ViewGroup card) {
         ViewGroup.LayoutParams params = card.getLayoutParams();
         if (params != null && params.height != 0) {
             params.height = 0;
@@ -274,76 +329,54 @@ public class CoolApkTarget extends SchoolTargetBase {
         }
     }
 
-    /**
-     * 只在「要插入的确实是广告卡」时断开插入，其余原样放行。
-     *
-     * <h3>为什么不直接 noop 整个方法</h3>
-     * 无差别 noop 会连正常内容一起断，且列表里可能留下占位（表现为空白行）。
-     * 所以判据放在实参上：第一个参数是 sponsor 实体才拦，其它调用原样 proceed。
-     *
-     * <h3>为什么拦这一层</h3>
-     * 真机日志（2026-10-06 11:47）表明：广告卡是作为<b>第一个实参直接传进 ހ / Ԭ 的</b>，
-     * 并不经过 {@code EntityAdHelper.Ϳ} 的列表 —— 所以过滤列表挡不住它，
-     * 必须在插入这一步断。
-     *
-     * <h3>真机验证（2026-10-06 11:54）</h3>
-     * 信息流滚动时实际命中并断开：
-     * <pre>
-     *   ހ [已拦截] in{...sponsorCard-feedList-headline-2,
-     *       List(n=25, t=[EntityCard|EntityCard|EntityCard|Feed])} -> blocked
-     *   ހ [已拦截] in{...sponsorCard-feedList-huati.23257-0,
-     *       List(n=22, t=[EntityCard|EntityCard|Feed|Feed])} -> blocked
-     *   Ԭ [已拦截] in{...sponsorCard-feedList-huati.23257-0-2, ...} -> blocked
-     * </pre>
-     * 这几次的列表里<b>没有任何 HolderItem 占位</b>，所以断开插入不会留白。
-     *
-     * <h3>仍待核验</h3>
-     * 回复列表（{@code feedDetailReplySponsorCard}）的列表由 HolderItem 组成，
-     * 那一路本次未命中，断开后是否留白仍需真机肉眼核验。
-     */
-    private synchronized boolean noopSponsor(final ClassLoader cl, final String className,
-                                          final String methodName, final String label) {
+    // 两个版本的 base.apk 均未声明业务类，待运行时类可用后按完整签名查找。
+    private static Method uniqueInstanceMethod(Class<?> owner, Class<?> result, Class<?>... params) {
+        Method found = null;
+        for (Method candidate : owner.getDeclaredMethods()) {
+            if (Modifier.isStatic(candidate.getModifiers()) || candidate.isBridge()
+                    || candidate.getReturnType() != result
+                    || !Arrays.equals(candidate.getParameterTypes(), params)) continue;
+            if (found != null) return null;
+            found = candidate;
+        }
+        return found;
+    }
+
+    /** 仅对广告实体跳过插入，两个重载分别负责普通列表和 RecyclerView。 */
+    private boolean noopSponsor(ClassLoader cl, boolean withRecycler) {
+        String label = withRecycler ? "广告卡界面插入" : "广告卡列表插入";
         try {
-            Class<?> cls = Xp.findClassIfExists(className, cl);
-            if (cls == null) {
-                log("noopSponsor MISS: " + label + " —— 类不存在");
+            Class<?> owner = Xp.findClass(C_DELAY_AD, cl);
+            Class<?> entity = Xp.findClass(TARGET_PKG + ".model.Entity", cl);
+            Method method = withRecycler
+                    ? uniqueInstanceMethod(owner, void.class, entity, List.class,
+                            Xp.findClass("androidx.recyclerview.widget.RecyclerView", cl))
+                    : uniqueInstanceMethod(owner, void.class, entity, List.class);
+            if (method == null) {
+                log("noopSponsor MISS: " + label + " 无唯一签名");
                 return false;
             }
-            int count = 0;
-            for (Method method : cls.getDeclaredMethods()) {
-                if (!method.getName().equals(methodName)) {
-                    continue;
+            if (installedMethods.contains(method)) return true;
+            Xp.hook(method, chain -> {
+                Object first = chain.getArgs().isEmpty() ? null : chain.getArgs().get(0);
+                boolean sponsor = false;
+                try {
+                    sponsor = isSponsor(first);
+                } catch (Throwable ignored) {
                 }
-                count++;
-                if (installedMethods.contains(method)) {
-                    continue;
-                }
-                Xp.hook(method, chain -> {
-                    Object first = chain.getArgs().isEmpty() ? null : chain.getArgs().get(0);
-                    boolean sponsor = false;
+                if (sponsor) {
                     try {
-                        sponsor = isSponsor(first);
+                        if (reserveCall(label + " [已拦截]")) {
+                            logCall(label + " [已拦截]", summarizeArgs(chain.getArgs()), "blocked");
+                        }
                     } catch (Throwable ignored) {
                     }
-                    if (sponsor) {
-                        try {
-                            if (reserveCall(label + " [已拦截]")) {
-                                logCall(label + " [已拦截]", summarizeArgs(chain.getArgs()), "blocked");
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                        return null;
-                    }
-                    return chain.proceed();
-                });
-                installedMethods.add(method);
-            }
-            if (count == 0) {
-                log("noopSponsor MISS: " + label + " —— 方法不存在");
-                return false;
-            } else {
-                log("noopSponsor OK: " + label + " (" + count + " 个重载) —— 仅 sponsor 卡断开插入");
-            }
+                    return null;
+                }
+                return chain.proceed();
+            });
+            installedMethods.add(method);
+            log("noopSponsor OK: " + label + " " + method.getName());
             return true;
         } catch (Throwable t) {
             log("noopSponsor FAILED: " + label + " : " + t);
@@ -545,17 +578,16 @@ public class CoolApkTarget extends SchoolTargetBase {
      * 先过滤输入，再过滤输出；内部广告回调仍可能运行，展示效果需独立核验。
      * 只匹配已测绘的 (List, boolean) 签名，不改变无关重载。
      */
-    private synchronized boolean filterSponsors(final ClassLoader cl, final String className,
-                                             final String methodName, final String label) {
+    private boolean filterSponsors(ClassLoader cl, String className, String label) {
         try {
             Class<?> cls = Xp.findClassIfExists(className, cl);
             if (cls == null) {
                 log("filter MISS: " + label + " —— 类不存在");
                 return false;
             }
-            Method method = Xp.findMethod(cls, methodName, List.class, boolean.class);
-            if (method == null || !List.class.isAssignableFrom(method.getReturnType())) {
-                log("filter MISS: " + label + " —— (List, boolean) -> List 签名不存在");
+            Method method = uniqueInstanceMethod(cls, List.class, List.class, boolean.class);
+            if (method == null) {
+                log("filter MISS: " + label + " —— (List, boolean) -> List 无唯一签名");
                 return false;
             }
             if (installedMethods.contains(method)) {

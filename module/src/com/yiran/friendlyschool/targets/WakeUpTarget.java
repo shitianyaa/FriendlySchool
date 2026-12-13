@@ -9,6 +9,7 @@ package com.yiran.friendlyschool.targets;
  * 移植来源与逐点 diff 由开发记录保存（未随本仓库发布）。
  */
 
+import com.yiran.friendlyschool.core.DexKitCache;
 import com.yiran.friendlyschool.core.HookContext;
 import com.yiran.friendlyschool.core.SchoolTargetBase;
 import com.yiran.friendlyschool.core.Xp;
@@ -412,13 +413,8 @@ public class WakeUpTarget extends SchoolTargetBase {
         // 任务实例的构造必然在 Application 初始化之后，即必然在本挂钩之后。
         installLaunchTaskKill(ctx.classLoader);
 
-        ctx.onAppReady(new HookContext.AppReady() {
-            @Override
-            public void run(ClassLoader appClassLoader) {
-                // 与原实现一致：用 LoadPackageParam.classLoader
-                installAppHooks(ctx.classLoader);
-            }
-        });
+        ctx.onAppReadyWithContext((cl, context) -> installAppHooks(ctx.classLoader,
+                context, TARGET_PKG.equals(ctx.processName)));
     }
 
     // ------------------------------------------------------- 广告门禁（E1-E3）
@@ -426,57 +422,62 @@ public class WakeUpTarget extends SchoolTargetBase {
     /** 原来只从 attach 进来一次；合并后 attach/onCreate 两条路径都会回调，这里用原子标记保证幂等。 */
     private final AtomicBoolean appHooksInstalled = new AtomicBoolean(false);
 
-    private void installSplashGate(ClassLoader cl) {
+    private void installSplashGate(ClassLoader cl, Context context, boolean mainProcess) {
         String legacy = APP + "aaa.utils.OooOOOO";
-        if (Xp.findMethod(Xp.findClassIfExists(legacy, cl), "OooO0OO") != null) {
+        java.lang.reflect.Method cold = Xp.findMethod(Xp.findClassIfExists(legacy, cl), "OooO0OO");
+        if (cold != null && cold.getReturnType() == boolean.class
+                && java.lang.reflect.Modifier.isStatic(cold.getModifiers())) {
             hookFalse(cl, legacy, "OooO0OO", "开屏广告");
+            hookFalse(cl, legacy, "OooO00o", "插播广告");
+            hookFalse(cl, legacy, "OooO0O0", "商城位广告");
+            hookNoop(cl, APP + "schedule.home.HomeBannerController", "OooOo00",
+                    new Object[0], "首页 banner");
+            hookNoop(cl, APP + "manage.HomeDialogHelper", "OooOOO0",
+                    new Object[] { "androidx.activity.ComponentActivity", "kotlin.jvm.functions.Function0" },
+                    "首页弹窗");
             return;
         }
-        // 6.8.2 的混淆短名可能复用，仅处理启动页选择 showAd 的调用。
+        if (!mainProcess) return;
+        if (context == null) {
+            log("开屏门禁缺少上下文，保留原行为");
+            return;
+        }
         try {
-            Class<?> owner = Xp.findClass("o0OOo000.OooO0OO", cl);
-            java.lang.reflect.Method gate = owner.getDeclaredMethod("OooO0OO");
-            if (gate.getReturnType() != boolean.class
-                    || !java.lang.reflect.Modifier.isStatic(gate.getModifiers())) {
-                log("开屏广告判断签名不匹配，保留原行为");
+            long version = DexKitCache.versionCode(context);
+            if (version == 572) {
+                hookNoop(cl, APP + "tab.pages.main.banner.HomeBannerController", "OooOo00",
+                        new Object[0], "首页 banner");
+                // 只让广告弹窗查询返回空结果，保留初始化和后续回调。
+                hookNoop(cl, APP + "launch.popup.HomeDialogHelper", "OooO0oO",
+                        new Object[] { "androidx.activity.ComponentActivity",
+                                APP + "promotion.data.dto.Bannerconf", "oO0OOoO0.OooOo00" }, "首页弹窗");
+            }
+            WakeUpSplashGate gate = WakeUpSplashGate.resolve(context, cl, version);
+            if (gate == null) {
+                log("开屏门禁暂不可用，保留原行为");
                 return;
             }
-            Xp.hook(gate, chain -> {
-                for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-                    if ((APP + "SplashActivity").equals(frame.getClassName())
-                            && "o0OO00O".equals(frame.getMethodName())) {
-                        logOnce("gate 开屏广告 -> false (SplashActivity.o0OO00O)");
-                        return Boolean.FALSE;
-                    }
-                }
-                return chain.proceed();
+            String owner = gate.method.getDeclaringClass().getName();
+            if (!gate.hot.isEmpty()) hookFalse(cl, owner, gate.hot, "插播广告");
+            else log("插播广告无唯一匹配");
+            if (!gate.store.isEmpty()) hookFalse(cl, owner, gate.store, "商城位广告");
+            else log("商城位广告无唯一匹配");
+            Xp.hook(gate.method, chain -> {
+                if (!gate.fromSplash()) return chain.proceed();
+                logOnce("gate 开屏广告 -> false (SplashActivity)");
+                return Boolean.FALSE;
             });
         } catch (Throwable t) {
             log("hook FAILED: 开屏广告 " + t);
         }
     }
 
-    private void installAppHooks(ClassLoader cl) {
+    private void installAppHooks(ClassLoader cl, Context context, boolean mainProcess) {
         if (!appHooksInstalled.compareAndSet(false, true)) {
             return;
         }
         // E1 开屏广告：SplashActivity 检查 !OooO0OO() 时走它自带的 "not showAd,jumpMainPage" 分支。
-        installSplashGate(cl);
-
-        // E2 热启动插播广告：aaa.utils.OooOO0$OooO00o 用它决定是否拉起 ResumeSplashActivity。
-        hookFalse(cl, APP + "aaa.utils.OooOOOO", "OooO00o", "插播广告");
-
-        // E3 商城位广告：widget.StoreLayout 用它决定是否请求广告。
-        hookFalse(cl, APP + "aaa.utils.OooOOOO", "OooO0O0", "商城位广告");
-
-        // E4 首页 banner（服务端 Bannerconf.homeDiversionBanner / homeIconBanner）
-        hookNoop(cl, APP + "schedule.home.HomeBannerController", "OooOo00",
-                new Object[0], "首页 banner");
-
-        // E5 首页弹窗（服务端 Bannerconf.homePopupBanner）
-        hookNoop(cl, APP + "manage.HomeDialogHelper", "OooOOO0",
-                new Object[] { "androidx.activity.ComponentActivity", "kotlin.jvm.functions.Function0" },
-                "首页弹窗");
+        installSplashGate(cl, context, mainProcess);
 
         // E7 会员专区：不单独 findAndHookMethod 加载 Activity 类（那会在 Application.attach 阶段
         // 提前装载 Compose 依赖），而是在 E6 的 Activity.onCreate 钩子里按类名判断。
@@ -1429,22 +1430,6 @@ public class WakeUpTarget extends SchoolTargetBase {
     }
 
     /**
-     * 拿 Application Context（ActivityThread.currentApplication()，boot classloader 反射，
-     * 不碰目标 App 类）。拿不到返回 null —— 调用方必须退回原方法并出声，不得静默降级。
-     */
-    private static android.content.Context appContext() {
-        try {
-            Class<?> at = Class.forName("android.app.ActivityThread", false, null);
-            java.lang.reflect.Method current = at.getDeclaredMethod("currentApplication");
-            current.setAccessible(true);
-            Object app = current.invoke(null);
-            return app instanceof android.content.Context ? (android.content.Context) app : null;
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    /**
      * 模块自有的偏好对象：成功取得后缓存，失败一律返回 null 让调用方退回原方法。
      * **不缓存失败** —— 拿不到 Application Context 的时机是暂时的，下次调用要能重试。
      */
@@ -1453,7 +1438,7 @@ public class WakeUpTarget extends SchoolTargetBase {
         if (cached != null) {
             return cached;
         }
-        android.content.Context c = appContext();
+        android.content.Context c = HookContext.currentApplication();
         if (c == null) {
             logOnce("V组：拿不到 Application Context，偏好读写退回原方法（未登录用户可能无法保存）");
             return null;
@@ -1745,7 +1730,7 @@ public class WakeUpTarget extends SchoolTargetBase {
     }
 
     private static File appFilesDir() {
-        Context ctx = appContext();
+        Context ctx = HookContext.currentApplication();
         return ctx == null ? null : ctx.getFilesDir();
     }
 

@@ -1,5 +1,7 @@
 package com.yiran.friendlyschool.targets;
 
+import android.content.Context;
+
 import com.yiran.friendlyschool.core.HookContext;
 import com.yiran.friendlyschool.core.SchoolTargetBase;
 import com.yiran.friendlyschool.core.Xp;
@@ -106,12 +108,8 @@ public class GybkTarget extends SchoolTargetBase {
             return;
         }
 
-        ctx.onAppReady(new HookContext.AppReady() {
-            @Override
-            public void run(ClassLoader cl) {
-                installAllHooks(cl);
-            }
-        });
+        ctx.onAppReadyWithContext((cl, context) -> installAllHooks(cl,
+                TARGET_PKG.equals(ctx.processName) ? context : null));
     }
 
     /**
@@ -119,7 +117,7 @@ public class GybkTarget extends SchoolTargetBase {
      *
      * @param cl 目标应用运行时 ClassLoader
      */
-    private synchronized void installAllHooks(ClassLoader cl) {
+    private synchronized void installAllHooks(ClassLoader cl, Context context) {
         if (cl == null) {
             log("hook FAILED: ClassLoader 为空");
             return;
@@ -130,7 +128,7 @@ public class GybkTarget extends SchoolTargetBase {
 
         if (policyClass != null) {
             installNativeAdPolicyHooks(policyClass);
-            installHomeBannerHook(cl);
+            if (context != null) installHomeBannerHook(cl, context);
         }
         if (legacySpClass != null) {
             installLegacyVipHooks(legacySpClass);
@@ -159,15 +157,15 @@ public class GybkTarget extends SchoolTargetBase {
         }
     }
 
-    /** 4.0.10 的首页轮播有空列表分支，由 Compose 自己完成收尾和重组。 */
-    private void installHomeBannerHook(ClassLoader cl) {
+    private boolean bannerResolved;
+
+    private void installHomeBannerHook(ClassLoader cl, Context context) {
+        if (bannerResolved) return;
         try {
-            Class<?> owner = Xp.findClass("com.takeray.nativeapp.feature.banner.HomeBannerCarouselKt", cl);
-            Method carousel = owner.getDeclaredMethod("H", List.class,
-                    Xp.findClass("kotlin.jvm.functions.Function1", cl),
-                    Xp.findClass("kotlin.jvm.functions.Function2", cl),
-                    Xp.findClass("androidx.compose.runtime.Composer", cl), int.class, int.class);
-            if (carousel.getReturnType() != void.class) {
+            Method carousel = GybkHomeBanner.resolve(context, cl);
+            if (carousel == null) {
+                bannerResolved = true;
+                logOnce("首页轮播暂无匹配，保留原行为");
                 return;
             }
             hookOnce(carousel, chain -> {
@@ -176,6 +174,7 @@ public class GybkTarget extends SchoolTargetBase {
                 logOnce("hit: 首页轮播已收起");
                 return chain.proceed(args);
             });
+            bannerResolved = true;
         } catch (Throwable t) {
             logOnce("首页轮播未适配: " + t);
         }
