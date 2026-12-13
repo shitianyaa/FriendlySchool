@@ -6,4 +6,7 @@
 # 编译器生成的调试注解不参与运行时调用。
 -dontwarn kotlin.jvm.internal.SourceDebugExtension
 -dontwarn org.jetbrains.annotations.**
+# android.jar 缺少这两个 invokedynamic 引导类。后续 D8 会转换 lambda 和字符串拼接。
+-dontwarn java.lang.invoke.LambdaMetafactory
+-dontwarn java.lang.invoke.StringConcatFactory
 -keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*

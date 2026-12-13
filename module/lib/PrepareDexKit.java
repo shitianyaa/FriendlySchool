@@ -69,7 +69,7 @@ class PrepareDexKit {
         String jdk = System.getProperty("java.home");
         ProcessBuilder r8 = new ProcessBuilder(Path.of(jdk, "bin", "java").toString(),
                 "-cp", tools.resolve("lib/d8.jar").toString(), "com.android.tools.r8.R8",
-                "--classfile", "--release", "--lib", jdk, "--lib", android.toString(),
+                "--classfile", "--release", "--lib", android.toString(),
                 "--pg-conf", rules.toString(), "--output", out.resolve("runtime.jar").toString(),
                 deps.resolve("dexkit.jar").toString());
         for (Path library : libraries) r8.command().add(library.toString());

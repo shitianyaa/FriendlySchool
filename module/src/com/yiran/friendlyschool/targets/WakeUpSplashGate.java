@@ -20,7 +20,7 @@ import java.util.List;
 final class WakeUpSplashGate {
     private static final String SPLASH = "com.suda.yzune.wakeupschedule.SplashActivity";
     private static final String KNOWN_572 = "o0OOo000.OooO0OO#OooO0OO#o0OO00O#OooO00o#OooO0O0";
-    private static final int RULE_VERSION = 3;
+    private static final int RULE_VERSION = 4;
 
     final Method method;
     private final String caller;
@@ -68,7 +68,7 @@ final class WakeUpSplashGate {
         for (MethodData target : caller.getInvokes()) {
             if (target.getParamCount() != 0 || !"boolean".equals(target.getReturnTypeName())
                     || !Modifier.isStatic(target.getModifiers())) continue;
-            if (match != null) return "";
+            if (match != null && !match.getDescriptor().equals(target.getDescriptor())) return "";
             match = target;
         }
         if (match == null) return "";
