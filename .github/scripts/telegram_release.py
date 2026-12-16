@@ -1,5 +1,6 @@
 """Send one published FriendlySchool APK to Telegram, or preview without a bot token."""
 
+import hashlib
 import html
 import json
 import os
@@ -37,6 +38,12 @@ def format_line(line):
     return inline(line)
 
 
+def caption_length(line):
+    """Count visible UTF-16 units after Telegram HTML parsing."""
+    visible = html.unescape(re.sub(r"<[^>]+>", "", line))
+    return len(visible.encode("utf-16-le")) // 2
+
+
 def caption(tag, body):
     lines = (body or "").strip().splitlines()
     title = f"FriendlySchool {tag}"
@@ -47,17 +54,12 @@ def caption(tag, body):
         result.append("")
     result.extend(format_line(line) for line in lines)
 
-    # Keep whole lines and balanced HTML tags. Count UTF-16 units conservatively.
-    def length(line):
-        visible = html.unescape(re.sub(r"<[^>]+>", "", line))
-        return len(visible.encode("utf-16-le")) // 2
-
-    if length("\n".join(result)) > 1024:
+    if caption_length("\n".join(result)) > 1024:
         footer = "… 完整更新说明见下方 Release。"
         kept = []
-        remaining = 1024 - length(footer) - 2
+        remaining = 1024 - caption_length(footer) - 2
         for line in result:
-            remaining -= length(line) + 1
+            remaining -= caption_length(line) + 1
             if remaining < 0:
                 break
             kept.append(line)
@@ -123,8 +125,9 @@ def main():
         "gh", "api", "-H", "Accept: application/octet-stream",
         f"repos/{REPO}/releases/assets/{asset['id']}",
     ])
-    if len(apk) != asset["size"] or not apk.startswith(b"PK\x03\x04"):
-        raise SystemExit("下载的 APK 与 Release 附件不符，已取消发送。")
+    if (len(apk) != asset["size"] or not apk.startswith(b"PK\x03\x04")
+            or asset.get("digest") != "sha256:" + hashlib.sha256(apk).hexdigest()):
+        raise SystemExit("APK 大小、格式或 SHA-256 校验失败，请核对 Release 附件及摘要。已取消发送。")
     fields = {"chat_id": CHANNEL, "caption": text, "parse_mode": "HTML",
               "reply_markup": json.dumps({"inline_keyboard": buttons})}
     message = send_document(token, fields, asset, apk)

@@ -24,7 +24,12 @@ OUT="$MOD/build"
 
 # 交付目录：本目录自带的 dist/（可用环境变量 APPDIR 覆盖）
 APPDIR="${APPDIR:-$ROOT/dist}"
-APK_NAME="FriendlySchool-LSPosed-v2.5.4.apk"
+VERSION_NAME="$(sed -nE 's/.*android:versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$MOD/AndroidManifest.xml")"
+if [[ ! "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Manifest versionName 无效" >&2
+  exit 1
+fi
+APK_NAME="FriendlySchool-LSPosed-v$VERSION_NAME.apk"
 
 # 工具链（可用环境变量覆盖；本机实际位置见 README「环境事实」）
 BT_W="${BT_W:-D:\\AndroidSDK\\build-tools\\34.0.0}"
@@ -185,5 +190,9 @@ sha256sum "$OUT/module.apk"
 
 mkdir -p "$APPDIR"
 FINAL="$APPDIR/$APK_NAME"
-cp "$OUT/module.apk" "$FINAL"
-echo "已同步发布: $FINAL"
+FINAL_TMP="$(mktemp "$APPDIR/.$APK_NAME.tmp.XXXXXX")"
+trap 'rm -f -- "$FINAL_TMP"' EXIT
+cp --preserve=mode -- "$OUT/module.apk" "$FINAL_TMP"
+mv -f -- "$FINAL_TMP" "$FINAL"
+trap - EXIT
+echo "已复制构建产物: $FINAL"

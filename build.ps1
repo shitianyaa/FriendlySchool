@@ -17,7 +17,10 @@ $META_X = Join-Path $META "META-INF\xposed"
 $MANIFEST = Join-Path $MOD "AndroidManifest.xml"
 
 $APP_DIR = if ($env:APPDIR) { $env:APPDIR } else { Join-Path $SCRIPT_DIR "dist" }
-$APK_NAME = "FriendlySchool-LSPosed-v2.5.4.apk"
+[xml]$manifestXml = Get-Content -LiteralPath $MANIFEST -Raw -Encoding UTF8
+$versionName = $manifestXml.DocumentElement.GetAttribute("versionName", "http://schemas.android.com/apk/res/android")
+if ($versionName -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Manifest versionName 无效" }
+$APK_NAME = "FriendlySchool-LSPosed-v$versionName.apk"
 
 $D8 = Join-Path $BT "d8.bat"
 $AAPT2 = Join-Path $BT "aapt2.exe"
@@ -196,6 +199,17 @@ Write-Host "SHA-256: $apkHash"
 if (-not (Test-Path -LiteralPath $APP_DIR)) {
     New-Item -ItemType Directory -Path $APP_DIR -Force | Out-Null
 }
-$FINAL_APK = Join-Path $APP_DIR $APK_NAME
-Copy-Item -LiteralPath "$OUT\module.apk" -Destination $FINAL_APK -Force
-Write-Host "已同步发布至交付目录: $FINAL_APK" -ForegroundColor Yellow
+$directory = (Resolve-Path -LiteralPath $APP_DIR).ProviderPath
+$FINAL_APK = Join-Path $directory $APK_NAME
+$staging = Join-Path $directory ([IO.Path]::GetRandomFileName())
+try {
+    [IO.File]::Copy("$OUT\module.apk", $staging)
+    if ([IO.File]::Exists($FINAL_APK)) {
+        [IO.File]::Replace($staging, $FINAL_APK, [NullString]::Value)
+    } else {
+        [IO.File]::Move($staging, $FINAL_APK)
+    }
+} finally {
+    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging }
+}
+Write-Host "已复制构建产物: $FINAL_APK" -ForegroundColor Yellow

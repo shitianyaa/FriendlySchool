@@ -12,7 +12,12 @@ KS="${KEYSTORE:-$MOD/mod.keystore}"
 META_DIR="$MOD/meta/META-INF/xposed"
 MANIFEST="$MOD/AndroidManifest.xml"
 APPDIR="${APPDIR:-$ROOT/dist}"
-APK_NAME="FriendlySchool-LSPosed-v2.5.4.apk"
+VERSION_NAME="$(sed -nE 's/.*android:versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$MOD/AndroidManifest.xml")"
+if [[ ! "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Manifest versionName 无效" >&2
+  exit 1
+fi
+APK_NAME="FriendlySchool-LSPosed-v$VERSION_NAME.apk"
 
 fail() {
   echo "$*" >&2

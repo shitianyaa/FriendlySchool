@@ -210,7 +210,7 @@ ANDROID_HOME="$HOME/Android/Sdk" bash build-linux.sh
 
 ### 产物与签名
 
-构建产物为 `module/build/module.apk`，另复制到 `dist/FriendlySchool-LSPosed-v2.5.4.apk`；可用 `APPDIR` 环境变量指定交付目录。首次构建自动生成 `module/mod.keystore`，后续更新须复用同一密钥；密钥与构建产物均不入库。
+三个构建入口均从 Manifest 读取 `versionName`。构建产物为 `module/build/module.apk`，另复制到 `dist/FriendlySchool-LSPosed-v<versionName>.apk`；可用 `APPDIR` 环境变量指定交付目录。首次构建自动生成 `module/mod.keystore`，后续更新须复用同一密钥；密钥与构建产物均不入库。
 
 Linux 仅在未指定 `KEYSTORE` 且默认本地密钥不存在时创建测试签名身份；密码需由调用方提供，建议使用密码管理器生成。密钥先写入 `module/mod.keystore.tmp.*/` 私有临时目录，成功后再原子移动到正式路径，新密钥权限为 `0600`。已有默认本地密钥只收紧文件权限，内容和密码不变；损坏或密码错误时明确失败，不自动重建。
 
@@ -218,11 +218,11 @@ Linux 仅在未指定 `KEYSTORE` 且默认本地密钥不存在时创建测试�
 
 两个 Windows 脚本仍保留原有签名约定，不支持本节新增的密码环境变量。`build.ps1` 在 `module/mod.keystore` 缺失时会自动生成一个 `android` / `android` 的本地密钥，不会像 Linux 入口那样拒绝构建——用正式密钥出包前请确认该文件已存在，否则签名身份会被静默换掉，设备上无法覆盖升级。Linux 新建的强密码密钥若需在 Windows 复用，Windows 侧也必须使用同一密码；不要为迁就旧脚本而重新生成或降级已有密钥。
 
-Linux 交付 APK 时，先复制到交付目录中的临时文件，再原子替换目标 APK；复制失败时保留上一次的完整产物。正常退出和捕获到 `SIGINT` / `SIGTERM` 时清理本次临时文件；不可捕获的终止或断电可能留下临时文件，临时密钥目录也已加入忽略规则，避免误提交。
+三个脚本交付 APK 时，先复制到交付目录中的临时文件，再原子替换目标 APK；复制失败时保留上一次的完整产物。Linux 脚本正常退出或捕获到 `SIGINT` / `SIGTERM` 时清理本次临时文件；不可捕获的终止或断电可能留下临时文件，临时密钥目录也已加入忽略规则，避免误提交。
 
-官方模块仓库的 Release 标题使用 `2.5.4`，标签使用 `17-2.5.4`，随 Release 上传 APK，并使用 changelog 的 2.5.4 条目作为更新说明。
+官方模块仓库的 Release 标题使用 `<versionName>`，标签使用 `<versionCode>-<versionName>`。上传验收过的 APK，正文取自 `CHANGELOG.md` 对应版本的完整条目。
 
-发布后同步个人仓镜像：个人仓 Release 标签用 `v2.5.4`，上传同一份 APK，两处 asset 哈希必须一致。顺序上先发官方仓、再发镜像；README 的安装入口始终指向官方仓，所以镜像未及时更新时用户不会装到旧版。
+先发布官方仓，再同步个人仓镜像。个人仓 Release 标签用 `v<versionName>`，两仓使用相同的正文和 APK，核对附件的 SHA-256。README 的安装入口始终指向官方仓。
 
 ## 📜 许可证
 
