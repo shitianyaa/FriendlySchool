@@ -37,6 +37,7 @@ package com.yiran.friendlyschool.targets;
  */
 
 import android.content.Context;
+import android.content.res.AssetManager;
 import android.graphics.Bitmap;
 import android.util.Base64;
 import android.webkit.ServiceWorkerClient;
@@ -309,6 +310,8 @@ public class JMComicTarget extends SchoolTargetBase {
         hookPageFinished();
     }
 
+    private volatile AssetManager hostAssets;
+
     /**
      * 通过框架公开入口 {@code WebView#setWebViewClient} 捕获运行时实际传入的
      * {@code WebViewClient} 具体类（如 Capacitor 的混淆子类），对其 {@code shouldInterceptRequest}
@@ -323,6 +326,7 @@ public class JMComicTarget extends SchoolTargetBase {
             Xp.hook(m, chain -> {
                 Object arg = chain.getArgs().isEmpty() ? null : chain.getArg(0);
                 if (arg instanceof WebViewClient) {
+                    hostAssets = ((WebView) chain.getThisObject()).getContext().getAssets();
                     hookShouldIntercept(arg.getClass(), "WebViewClient", 1,
                             WebView.class, WebResourceRequest.class);
                 }
@@ -472,6 +476,7 @@ public class JMComicTarget extends SchoolTargetBase {
         if (data == null) {
             return resp;
         }
+        if (script) return patchMainAsset(url, resp, where);
         byte[] original;
         try {
             original = readBytes(data);
@@ -482,8 +487,7 @@ public class JMComicTarget extends SchoolTargetBase {
         }
         byte[] patched = original;
         try {
-            patched = script ? JMComicHtmlPatcher.patchStartupScript(url, original)
-                    : JMComicHtmlPatcher.injectScriptIntoHtml(original, PATCH_JS);
+            patched = JMComicHtmlPatcher.injectScriptIntoHtml(original, PATCH_JS);
         } catch (Throwable t) {
             // 关键：原流已读完并关闭，必须用 original 重建响应，不能返回原 resp（否则白屏）。
             log("html inject FAILED at " + where + " (patch) : " + t);
@@ -491,16 +495,37 @@ public class JMComicTarget extends SchoolTargetBase {
         if (patched != original) {
             logOnce("patched at " + where + " (" + JMComicHtmlPatcher.redactUrl(url) + ")");
         }
-        if (script) {
-            resp.setData(new ByteArrayInputStream(patched));
-            if (patched != original && resp.getResponseHeaders() != null) {
-                Map<String, String> headers = new HashMap<>(resp.getResponseHeaders());
-                headers.keySet().removeIf("Content-Length"::equalsIgnoreCase);
-                resp.setResponseHeaders(headers);
+        return rebuildHtmlResponse(resp, patched, where);
+    }
+
+    // 独立读取 APK 内同一哈希的资源。读取或改写失败时，WebView 仍可消费原响应。
+    private WebResourceResponse patchMainAsset(String url, WebResourceResponse resp, String where) {
+        AssetManager assets = hostAssets;
+        if (assets == null) return resp;
+        WebResourceResponse replacement;
+        try {
+            byte[] original = readBytes(assets.open(JMComicHtmlPatcher.MAIN_ASSET));
+            byte[] patched = JMComicHtmlPatcher.patchStartupScript(url, original);
+            if (patched == original) {
+                logOnce("startup script unchanged at " + where);
+                return resp;
             }
+            Map<String, String> headers = new HashMap<>();
+            if (resp.getResponseHeaders() != null) headers.putAll(resp.getResponseHeaders());
+            headers.keySet().removeIf("Content-Length"::equalsIgnoreCase);
+            replacement = new WebResourceResponse(resp.getMimeType(),
+                    resp.getEncoding(), 200, "OK", headers, new ByteArrayInputStream(patched));
+        } catch (Throwable t) {
+            logOnce("startup script skipped at " + where + ": " + t);
             return resp;
         }
-        return rebuildHtmlResponse(resp, patched, where);
+        try {
+            resp.getData().close();
+        } catch (Exception ignored) {
+            // 新响应已就绪。
+        }
+        logOnce("startup script patched at " + where);
+        return replacement;
     }
 
     /** 用已读出的字节重建 HTML 响应；构造失败时保留原响应（此时流已空，属极端情形）。 */
