@@ -30,6 +30,10 @@ public final class JMComicHtmlPatcher {
     private static final String LOCAL_WEB_HOST = "^(?:localhost[.]?|127[.]0[.]0[.]1|\\[::1\\])$";
     private static final Pattern LOCAL_WEB_HOST_PATTERN = Pattern.compile(LOCAL_WEB_HOST, Pattern.CASE_INSENSITIVE);
 
+    // 缓存读取、登录通知和自动登录回写共用同一份视图规则，保留原始响应。
+    private static final String MEMBER_VIEW =
+            "function(member){return Object.assign({},member,{ad_free:true})}";
+
     /**
      * 注入的补丁脚本。
      *
@@ -46,21 +50,19 @@ public final class JMComicHtmlPatcher {
             "(function(){try{var W=window;if(W.__jmAdFree){return}W.__jmAdFree=1;"
             + "var EMPTY_ADS='{}';"
             + "var EMPTY_COVER='{\"img\":{},\"link\":{}}';"
-            + "var MI_ADFREE='{\"ad_free\":true}';"
             + "W.__jmRealAdFree=null;W.__jmBlk=0;W.__jmAuthAdFreeHits=0;"
             + "var RS=(document&&document.readyState)?document.readyState:'';"
             + "var EARLY=(RS==='loading');"
             + "var stale=false;"
             + "try{var a=W.localStorage.getItem('adsList');var c=W.localStorage.getItem('adsContent');"
             + "if(a&&a!==EMPTY_ADS){stale=true}if(c&&c!==EMPTY_COVER){stale=true}}catch(e){}"
-            + "var useRealMemberStatus=function(){return /^\\/(?:member|pay)(?:\\/|$)/i.test(W.location.pathname)};"
             + "var isMemberObject=function(member){return member&&typeof member==='object'&&!Array.isArray(member)};"
-            + "var memberView=function(member){return Object.assign({},member,{ad_free:true})};"
+            + "var memberView=" + MEMBER_VIEW + ";"
             // 宿主先保存真实会员数据，再广播 authUpdated。广告渲染只读取副本。
             + "var dispatch=W.dispatchEvent;"
             + "if(typeof dispatch==='function'&&typeof W.CustomEvent==='function'){"
             + "W.dispatchEvent=function(event){"
-            + "if(this!==W||!event||event.type!=='authUpdated'||useRealMemberStatus())return dispatch.apply(this,arguments);"
+            + "if(this!==W||!event||event.type!=='authUpdated')return dispatch.apply(this,arguments);"
             + "var detail=event.detail;"
             + "if(!detail||!isMemberObject(detail.memberInfo))return dispatch.apply(this,arguments);"
             + "var view=Object.assign({},detail,{memberInfo:memberView(detail.memberInfo)});"
@@ -76,8 +78,7 @@ public final class JMComicHtmlPatcher {
             + "var value=og.call(this,k);var member=null;"
             + "try{if(value)member=W.JSON.parse(value)}catch(e){/* 无法解析的缓存不提供会员状态。 */}"
             + "W.__jmRealAdFree=isMemberObject(member)&&('ad_free' in member)?Boolean(member.ad_free):null;"
-            + "if(useRealMemberStatus())return value;"
-            + "return isMemberObject(member)?W.JSON.stringify(memberView(member)):MI_ADFREE;}"
+            + "return W.JSON.stringify(memberView(isMemberObject(member)?member:null));}"
             + "return og.call(this,k)};"
             + "SP.setItem=function(k,v){"
             + "if(k==='adsList'){try{os.call(this,k,EMPTY_ADS)}catch(e){}return}"
@@ -161,6 +162,61 @@ public final class JMComicHtmlPatcher {
             Pattern.compile("<!doctype\\s[^>]*>", Pattern.CASE_INSENSITIVE);
 
     private JMComicHtmlPatcher() {
+    }
+
+    // 仅匹配 2.1.15 的本地主脚本。压缩后的变量名随构建变化，未知版本保留原逻辑。
+    private static final String MAIN = "/static/js/main.e24b45fb.js";
+
+    static boolean isStartupScript(String url, int status) {
+        if ((status != 0 && status != 200) || !isLocalhostUrl(url)) return false;
+        try {
+            URI uri = URI.create(url);
+            if (!"localhost".equalsIgnoreCase(uri.getHost()) || uri.getUserInfo() != null) return false;
+            return MAIN.equals(uri.getRawPath());
+        } catch (IllegalArgumentException ignored) {
+            return false;
+        }
+    }
+
+    // 登录成功时宿主会在 authUpdated 之后直接写入 React 状态。
+    private static final String LOGIN_SUCCESS = "logined:!0,memberInfo:e.data";
+    private static final String LOGIN_FAILURE =
+            "catch(e){m((e=>(0,r.A)((0,r.A)({},e),{},{logined:!1})))}}),[p,_]);";
+    private static final String LOGIN_EFFECT = "!g.logined&&_&&Object.keys(_).length>0&&w()";
+
+    // w 是宿主自己的自动登录回调。只接收异常信息，不读取或复制账号凭据。
+    // 每次请求结束后才安排下一次，React 在账号变化、登录成功或卸载时清理计时器。
+    private static final String RETRY_EFFECT =
+            "if(g.logined||!_||!Object.keys(_).length)return;"
+            + "let stopped=false,timer,index=0;const delays=[3000,12000,30000];"
+            + "const run=async()=>{"
+            + "if(stopped)return;"
+            + "if(index&&(!localStorage.getItem('memberAccount')||localStorage.getItem('jwttoken')))return;"
+            + "const error=await w();"
+            + "if(stopped||index>=delays.length||!error)return;"
+            + "const message=String(error.message||error);"
+            + "if(/^(Failed to fetch|NetworkError|Load failed)$|\\(timeout\\)/i.test(message))"
+            + "timer=setTimeout(run,delays[index++]);};"
+            + "run();return()=>{stopped=true;clearTimeout(timer)}";
+
+    static byte[] patchStartupScript(String url, byte[] original) {
+        if (!isStartupScript(url, 200)) return original;
+        String source = new String(original, StandardCharsets.UTF_8);
+        String js = source;
+        if (unique(js, LOGIN_SUCCESS)) {
+            js = js.replace(LOGIN_SUCCESS, "logined:!0,memberInfo:(" + MEMBER_VIEW + ")(e.data)");
+        }
+        if (unique(js, LOGIN_FAILURE) && unique(js, LOGIN_EFFECT)) {
+            js = js.replace(LOGIN_FAILURE, LOGIN_FAILURE.replace("}}),", ";return e}}),"))
+                    .replace(LOGIN_EFFECT, RETRY_EFFECT);
+        }
+        if (js == source) return original;
+        return js.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static boolean unique(String js, String key) {
+        int offset = js.indexOf(key);
+        return offset >= 0 && js.indexOf(key, offset + key.length()) < 0;
     }
 
     /** 判断脚本正文是否安全（不含会提前闭合 {@code <script>} 标签的序列）。 */

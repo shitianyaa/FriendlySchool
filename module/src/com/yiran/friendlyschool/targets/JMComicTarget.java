@@ -22,29 +22,10 @@ package com.yiran.friendlyschool.targets;
  *      successCallback / resolve 照常触发（它自己解密失败就会把 data 置空，是既有分支），
  *      状态机不会被掐断 —— 这正是易校园开屏卡死那个坑的反面。
  *   2. 禁止静默失效。hook 装上要出声、注入要出声、装不上也要出声。
- *   3. 伪造 ad_free（经明确选择的取舍，完整代价见 README）。
- *      目的：让 App 走它自己的「免广告会员」分支 —— FirstCover 在 adFreeStatus 为真时
- *      调 onNext(2) 而不是 onNext(1)，直接跳过只有广告内容、本身没有任何功能的
- *      SecondCover（coverOpen===3），不必对一页空白再点一次右上角的叉。
- *
- *      代价（已如实告知并经用户确认）：components/Member/CenterCard.tsx 的「狀態」一行
- *      读的是同一个字段 —— 仅当伪造还在生效（即下面的回退形态）才会显示成「超級JM人」。
- *      实现上**只注入 ad_free 这一个字段**，余额/到期/等级等其它字段一律保持服务端原值。
- *
- *      个人中心（/member）和赞助购买页（/pay）读取真实的 ad_free。
- *      历史：v2.1.x 只在开屏封面未走完时伪造（sessionStorage.state 置位即回真实值）。
- *      2.1.10 新增「补签」后，签到页 /daily 的 adFreeStatus 会因伪造已到期而读到真实
- *      的 ad_free:false，于是弹出「看 5 秒广告才能补签」的闸门 —— 而广告已被本 target
- *      清空，闸门永不放行，补签卡死。改为按路由伪造后，/daily 读到 ad_free:true，
- *      补签直接跳过广告弹窗（走 App 自己给免广告会员准备的分支）。
- *      会员卡和购买页都从 localStorage 读取相同的状态字段。
- *      setItem 一律存真实值，所以落盘数据不被污染（伪造只在读取侧生效）。
- *
- * 副作用与残留（如实记录，见 README）：
- *   - SecondCover 被跳过；ThreeCover 的年龄确认按钮未动，仍需要点。
- *   - 封面阶段内（启动后几秒）访客的 AVS Cookie 会短暂变成 AVS=undefined，
- *     封面走完即恢复为原始的 Cookie:""。
- *   - 本模块外的其它 WebView（例如 App 内打开的外链页）不受影响。
+ *   3. 客户端统一在会员信息副本上设置 ad_free，保留原始登录响应和缓存。
+ *      FirstCover 沿用宿主的免广告分支跳过 SecondCover，年龄确认仍需手动操作。
+ *      补签使用相同分支，避免等待空广告。个人中心和购买页也会读到免广告标志，
+ *      可能显示「超級JM人」，余额、到期时间和等级字段保持原值。
  *
  * v2.3.3（三处修复，详见各自常量/方法的注释）：
  *   - 回读校验改有界重试：服务端签到存在「写后读」传播延迟（实测 ~13s），原先只回读一次
@@ -89,6 +70,7 @@ import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
@@ -450,7 +432,7 @@ public class JMComicTarget extends SchoolTargetBase {
         }
         Object res = chain.proceed();
         if (res instanceof WebResourceResponse && req != null && req.getUrl() != null) {
-            return maybeInjectHtml(req.getUrl().toString(), (WebResourceResponse) res, where);
+            return patchLocalResponse(req.getUrl().toString(), (WebResourceResponse) res, where);
         }
         return res;
     }
@@ -474,8 +456,9 @@ public class JMComicTarget extends SchoolTargetBase {
         }
     }
 
-    private WebResourceResponse maybeInjectHtml(String url, WebResourceResponse resp, String where) {
-        if (!JMComicHtmlPatcher.isTargetHtmlCandidate(url, resp.getMimeType(), resp.getStatusCode())) {
+    private WebResourceResponse patchLocalResponse(String url, WebResourceResponse resp, String where) {
+        boolean script = JMComicHtmlPatcher.isStartupScript(url, resp.getStatusCode());
+        if (!script && !JMComicHtmlPatcher.isTargetHtmlCandidate(url, resp.getMimeType(), resp.getStatusCode())) {
             return resp;
         }
         // 注入以 UTF-8 解码/编码；响应声明了其它字符集时宁可跳过，也不能把整页转成乱码。
@@ -499,13 +482,23 @@ public class JMComicTarget extends SchoolTargetBase {
         }
         byte[] patched = original;
         try {
-            patched = JMComicHtmlPatcher.injectScriptIntoHtml(original, PATCH_JS);
+            patched = script ? JMComicHtmlPatcher.patchStartupScript(url, original)
+                    : JMComicHtmlPatcher.injectScriptIntoHtml(original, PATCH_JS);
         } catch (Throwable t) {
             // 关键：原流已读完并关闭，必须用 original 重建响应，不能返回原 resp（否则白屏）。
             log("html inject FAILED at " + where + " (patch) : " + t);
         }
         if (patched != original) {
-            logOnce("html injected at " + where + " (" + JMComicHtmlPatcher.redactUrl(url) + ")");
+            logOnce("patched at " + where + " (" + JMComicHtmlPatcher.redactUrl(url) + ")");
+        }
+        if (script) {
+            resp.setData(new ByteArrayInputStream(patched));
+            if (patched != original && resp.getResponseHeaders() != null) {
+                Map<String, String> headers = new HashMap<>(resp.getResponseHeaders());
+                headers.keySet().removeIf("Content-Length"::equalsIgnoreCase);
+                resp.setResponseHeaders(headers);
+            }
+            return resp;
         }
         return rebuildHtmlResponse(resp, patched, where);
     }
