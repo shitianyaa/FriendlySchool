@@ -478,6 +478,10 @@ public class WakeUpTarget extends SchoolTargetBase {
         }
         // E1 开屏广告：SplashActivity 检查 !OooO0OO() 时走它自带的 "not showAd,jumpMainPage" 分支。
         installSplashGate(cl, context, mainProcess);
+        if (mainProcess) {
+            installPullDownBlocker(cl);
+            installAutomaticUpdateBlocker(cl);
+        }
 
         // E7 会员专区：不单独 findAndHookMethod 加载 Activity 类（那会在 Application.attach 阶段
         // 提前装载 Compose 依赖），而是在 E6 的 Activity.onCreate 钩子里按类名判断。
@@ -513,6 +517,49 @@ public class WakeUpTarget extends SchoolTargetBase {
 
         // C组：底层广告子系统与隐私数据收集彻底灭活
         installSubsystemHooks(cl);
+    }
+
+    /** 关闭课表下拉推广，宿主在禁用时会重置已展开的区域。 */
+    private void installPullDownBlocker(ClassLoader cl) {
+        try {
+            Class<?> cls = Xp.findClassIfExists(APP + "schedule.pages.main.pulldown.PullDownBehavior", cl);
+            if (cls == null) {
+                cls = Xp.findClass(APP + "behavior.PullDownBehavior", cl);
+            }
+            java.lang.reflect.Method method = cls.getDeclaredMethod("setPullDownEnabled", boolean.class);
+            if (method.getReturnType() != void.class || java.lang.reflect.Modifier.isStatic(method.getModifiers())) {
+                throw new NoSuchMethodException(cls.getName() + "#setPullDownEnabled(boolean)");
+            }
+            Xp.hook(method, chain -> {
+                logOnce("gate 课表下拉推广 -> false");
+                return chain.proceed(new Object[] { Boolean.FALSE });
+            });
+            log("hook installed: 课表下拉推广 " + cls.getName());
+        } catch (Throwable t) {
+            log("hook FAILED: 课表下拉推广 " + t);
+        }
+    }
+
+    /** 首页自动更新任务以 null 表示没有待展示的弹窗，弹窗队列会继续处理。 */
+    private void installAutomaticUpdateBlocker(ClassLoader cl) {
+        try {
+            String job = "HomeDialogHelper$initData$2$checkUpdateJob$1";
+            Class<?> cls = Xp.findClassIfExists(APP + "launch.popup." + job, cl);
+            if (cls == null) {
+                cls = Xp.findClass(APP + "manage." + job, cl);
+            }
+            java.lang.reflect.Method method = cls.getDeclaredMethod("invokeSuspend", Object.class);
+            if (method.getReturnType() != Object.class || java.lang.reflect.Modifier.isStatic(method.getModifiers())) {
+                throw new NoSuchMethodException(cls.getName() + "#invokeSuspend(Object)");
+            }
+            Xp.hook(method, chain -> {
+                logOnce("noop 自动更新提示");
+                return null;
+            });
+            log("hook installed: 自动更新提示 " + cls.getName());
+        } catch (Throwable t) {
+            log("hook FAILED: 自动更新提示 " + t);
+        }
     }
 
     /**
