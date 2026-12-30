@@ -91,14 +91,8 @@ public class GybkTarget extends SchoolTargetBase {
     /** {@code fl.saas} 异步配置上报入口方法名。 */
     private static final String METHOD_GET_REQUEST_DATA = "getRequestData";
 
-    @Override
-    public String shortName() {
-        return TARGET_NAME;
-    }
-
-    @Override
-    public String packageName() {
-        return TARGET_PKG;
+    public GybkTarget() {
+        super(TARGET_NAME, TARGET_PKG);
     }
 
     @Override

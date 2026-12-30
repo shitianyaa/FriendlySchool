@@ -1,4 +1,4 @@
-package com.yiran.friendlyschool.targets;
+package com.yiran.friendlyschool.targets.wakeup;
 
 import java.util.ArrayList;
 import java.util.List;

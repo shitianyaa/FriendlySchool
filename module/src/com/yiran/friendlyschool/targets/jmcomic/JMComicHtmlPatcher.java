@@ -1,4 +1,4 @@
-package com.yiran.friendlyschool.targets;
+package com.yiran.friendlyschool.targets.jmcomic;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -163,77 +163,6 @@ public final class JMComicHtmlPatcher {
 
     private JMComicHtmlPatcher() {
     }
-
-    // 仅匹配 2.1.15 的本地主脚本。压缩后的变量名随构建变化，未知版本保留原逻辑。
-    private static final String MAIN = "/static/js/main.e24b45fb.js";
-
-    static boolean isStartupScript(String url, int status) {
-        return (status == 0 || status == 200) && isMainScriptUrl(url);
-    }
-
-    private static boolean isMainScriptUrl(String url) {
-        if (!isLocalhostUrl(url)) return false;
-        try {
-            URI uri = URI.create(url);
-            if (!"localhost".equalsIgnoreCase(uri.getHost()) || uri.getUserInfo() != null) return false;
-            return MAIN.equals(uri.getRawPath());
-        } catch (IllegalArgumentException ignored) {
-            return false;
-        }
-    }
-
-    static final String MAIN_ASSET = "public" + MAIN;
-
-    // 保留宿主原有的 dispatch 表达式，返回可取消的任务。登录状态只通过宿主
-    // 保存会话时发出的 authUpdated 更新，避免 await 后再次写入旧状态。
-    private static final String LOGIN_START = "w=(0,o.useCallback)((async()=>{if(_)try{const e=await ";
-    private static final String LOGIN_END = ".unwrap();200===e.code&&m((t=>(0,r.A)((0,r.A)({},t),"
-            + "{},{logined:!0,memberInfo:e.data})))}catch(e){m((e=>(0,r.A)((0,r.A)({},e),"
-            + "{},{logined:!1})))}}),[p,_]);";
-    private static final String LOGIN_EFFECT = "!g.logined&&_&&Object.keys(_).length>0&&w()}),[g.logined,_]";
-    private static final String LOGIN_POST = "const o=(0,i.G6)(\"API_MEMBER_LOGIN\");"
-            + "try{let t={};return await s.Ay.fetchPost(o,e,(e=>{";
-
-    // Redux 取消任务不会阻止底层 fetch 的回调。必须在写缓存和广播之前检查 signal。
-    private static final String GUARDED_POST = "const loginSignal=t.signal;" + LOGIN_POST
-            + "if(loginSignal.aborted)return;";
-
-    private static final String RETRY_EFFECT =
-            "if(g.logined||!_||!Object.keys(_).length)return;"
-            + "let stopped=false,timer,task,index=0;const delays=[3000,12000,30000];"
-            + "const run=async()=>{"
-            + "if(stopped)return;"
-            + "if(index){const token=localStorage.getItem('jwttoken');"
-            + "if(!localStorage.getItem('memberAccount')||(token&&token!=='null'&&token!=='\"\"'))return;}"
-            + "try{task=w();await task.unwrap()}catch(error){"
-            + "if(stopped||index>=delays.length||!error)return;"
-            + "const message=String(error.message||error).trim();"
-            + "if(/^(Failed to fetch|Network ?Error|Load failed|timeout(?: of \\d+ms exceeded)?)$|\\(timeout\\)/i.test(message))"
-            + "timer=setTimeout(run,delays[index++]);}finally{task=null}};"
-            + "run();return()=>{stopped=true;clearTimeout(timer);if(task)task.abort()}"
-            + "}),[g.logined,_,g.host]";
-
-    static byte[] patchStartupScript(String url, byte[] original) {
-        if (!isMainScriptUrl(url)) return original;
-        String source = new String(original, StandardCharsets.UTF_8);
-        // 回调、重试和取消保护必须同时匹配，避免部分改写。
-        if (!unique(source, LOGIN_START) || !unique(source, LOGIN_END)
-                || !unique(source, LOGIN_EFFECT) || !unique(source, LOGIN_POST)) return original;
-        int start = source.indexOf(LOGIN_START) + LOGIN_START.length();
-        int end = source.indexOf(LOGIN_END);
-        if (end <= start || end - start > 256 || !source.startsWith("p((0,l.in)(", start)) return original;
-        return source.replace(LOGIN_START, "w=(0,o.useCallback)((()=>")
-                .replace(LOGIN_END, "),[p,_]);")
-                .replace(LOGIN_POST, GUARDED_POST)
-                .replace(LOGIN_EFFECT, RETRY_EFFECT)
-                .getBytes(StandardCharsets.UTF_8);
-    }
-
-    private static boolean unique(String js, String key) {
-        int offset = js.indexOf(key);
-        return offset >= 0 && js.indexOf(key, offset + key.length()) < 0;
-    }
-
     /** 判断脚本正文是否安全（不含会提前闭合 {@code <script>} 标签的序列）。 */
     public static boolean isScriptTagSafe(String scriptBody) {
         return scriptBody != null && !CLOSING_SCRIPT_TAG.matcher(scriptBody).find();
@@ -377,7 +306,7 @@ public final class JMComicHtmlPatcher {
         return q >= 0 ? url.substring(0, q) : url;
     }
 
-    private static boolean isLocalhostUrl(String url) {
+    static boolean isLocalhostUrl(String url) {
         if (url == null) {
             return false;
         }

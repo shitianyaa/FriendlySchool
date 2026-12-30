@@ -11,8 +11,6 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * 唯一的新 API 工具层：libxposed 现代 API（API 102）没有任何 XposedHelpers 等价物，
@@ -147,32 +145,8 @@ public final class Xp {
         return module().hook(method).setId(id).intercept(hooker);
     }
 
-    /**
-     * 挂上这个类里**同名的每个已声明方法**（与 legacy XposedBridge.hookAllMethods 同语义，
-     * 只在本类声明的方法里找，不往父类走）。返回的列表长度 = 实际挂载数，调用点用它做自检。
-     */
-    public static List<HookHandle> hookAllNamed(Class<?> cls, String methodName, Hooker hooker) {
-        List<HookHandle> out = new ArrayList<HookHandle>();
-        if (cls == null || methodName == null) {
-            return out;
-        }
-        for (Method m : cls.getDeclaredMethods()) {
-            if (m.getName().equals(methodName)) {
-                out.add(hook(m, hooker));
-            }
-        }
-        return out;
-    }
-
-    public static List<HookHandle> hookAllConstructors(Class<?> cls, Hooker hooker) {
-        List<HookHandle> out = new ArrayList<HookHandle>();
-        if (cls == null) {
-            return out;
-        }
-        for (Constructor<?> c : cls.getDeclaredConstructors()) {
-            out.add(module().hook(c).intercept(hooker));
-        }
-        return out;
+    static HookHandle hook(Constructor<?> constructor, Hooker hooker) {
+        return module().hook(constructor).intercept(hooker);
     }
 
     // ------------------------------------------------------------ 调用 / 读字段

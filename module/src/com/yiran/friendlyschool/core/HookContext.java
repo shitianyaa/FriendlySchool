@@ -26,7 +26,7 @@ public final class HookContext {
     /** 这个进程的应用 ClassLoader（现代 API 里是 PackageReadyParam#getClassLoader）。 */
     public final ClassLoader classLoader;
 
-    private volatile boolean appReadyHooked;
+    private final HookRegistry lifecycle = new HookRegistry();
 
     public HookContext(String packageName, String processName, ClassLoader classLoader) {
         this.packageName = packageName;
@@ -43,7 +43,7 @@ public final class HookContext {
      * 在 Application 被 attach 之后、以及 onCreate 之后各回调一次。
      *
      * 两次是刻意的：被加固（易盾）的 App 在 attach 时业务类可能还没解密装载，
-     * 所以目标自己的 install 方法必须自己保证幂等（例如用 hooksInstalled 标记）。
+     * 各功能需按注册结果去重，第二次只补装未完成项。
      *
      * 与 legacy 实现保持同样的取值：
      *   attach   -> Context.getClassLoader()（chain 的 0 号参数）
@@ -60,45 +60,29 @@ public final class HookContext {
     }
 
     public void onAppReadyWithContext(final AppReadyWithContext action) {
-        if (appReadyHooked) {
-            return;
-        }
-        appReadyHooked = true;
+        register("attach", action, Context.class);
+        register("onCreate", action);
+    }
 
-        Method attach = Xp.findMethod(Application.class, "attach", Context.class);
-        if (attach == null) {
-            Xp.log("hook FAILED: Application#attach(Context) 没找到，onAppReady 只剩 onCreate 这条路");
-        } else {
-            Xp.hook(attach, chain -> {
+    private void register(String phase, AppReadyWithContext action, Class<?>... params) {
+        try {
+            Method method = Application.class.getDeclaredMethod(phase, params);
+            lifecycle.once(method, () -> Xp.hook(method, chain -> {
                 Object result = chain.proceed();
                 try {
-                    ClassLoader cl = appClassLoader(chain.getArg(0));
-                    if (cl != null) {
-                        action.run(cl, (Context) chain.getArg(0));
+                    Context context = (Context) (params.length == 0 ? chain.getThisObject() : chain.getArg(0));
+                    if (context != null && packageName.equals(context.getPackageName())) {
+                        ClassLoader cl = context.getClassLoader();
+                        if (cl != null) action.run(cl, context);
+                        else Xp.log("Application#" + phase + " 缺少 ClassLoader");
                     }
                 } catch (Throwable t) {
-                    Xp.log("onAppReady(attach) 回调失败: " + t);
+                    Xp.log("onAppReady(" + phase + ") 回调失败: " + t.getClass().getSimpleName());
                 }
                 return result;
-            });
-        }
-
-        Method onCreate = Xp.findMethod(Application.class, "onCreate");
-        if (onCreate == null) {
-            Xp.log("hook FAILED: Application#onCreate() 没找到，onAppReady 只剩 attach 这条路");
-        } else {
-            Xp.hook(onCreate, chain -> {
-                Object result = chain.proceed();
-                try {
-                    ClassLoader cl = appClassLoader(chain.getThisObject());
-                    if (cl != null) {
-                        action.run(cl, (Context) chain.getThisObject());
-                    }
-                } catch (Throwable t) {
-                    Xp.log("onAppReady(onCreate) 回调失败: " + t);
-                }
-                return result;
-            });
+            }));
+        } catch (Throwable t) {
+            Xp.log("Application#" + phase + " 注册失败: " + t.getClass().getSimpleName());
         }
     }
 
@@ -116,18 +100,5 @@ public final class HookContext {
         } catch (Throwable t) {
             return null;
         }
-    }
-
-    /**
-     * 从 attach/onCreate 的入参里取 ClassLoader。
-     *
-     * 只接受 Context（Application 也是 Context）；其它东西一律返回 null，由调用点跳过 ——
-     * 这两个 hook 挂在系统方法上，入参要是哪天不对，绝不能因此把目标 App 拖死。
-     */
-    public static ClassLoader appClassLoader(Object contextOrApplication) {
-        if (contextOrApplication instanceof Context) {
-            return ((Context) contextOrApplication).getClassLoader();
-        }
-        return null;
     }
 }

@@ -38,14 +38,8 @@ public final class QuZhiCampusTarget extends SchoolTargetBase {
     /** 复用既有弱引用、对象身份投递状态；每个 Activity 独立，避免进程级开关误伤下次启动。 */
     private final CoolApkSplashDispatch splashDispatch = new CoolApkSplashDispatch();
 
-    @Override
-    public String shortName() {
-        return "趣智校园";
-    }
-
-    @Override
-    public String packageName() {
-        return TARGET_PKG;
+    public QuZhiCampusTarget() {
+        super("趣智校园", TARGET_PKG);
     }
 
     @Override
