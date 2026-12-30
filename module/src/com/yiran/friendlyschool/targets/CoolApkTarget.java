@@ -85,14 +85,8 @@ public class CoolApkTarget extends SchoolTargetBase {
     private final Set<Class<?>> blockedActivities =
             Collections.synchronizedSet(new HashSet<Class<?>>());
 
-    @Override
-    public String shortName() {
-        return NAME;
-    }
-
-    @Override
-    public String packageName() {
-        return TARGET_PKG;
+    public CoolApkTarget() {
+        super(NAME, TARGET_PKG);
     }
 
     @Override

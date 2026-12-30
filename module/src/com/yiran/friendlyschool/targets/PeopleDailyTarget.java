@@ -94,14 +94,8 @@ public class PeopleDailyTarget extends SchoolTargetBase {
     private static volatile Method mUserId = null;
     private static volatile Method mUserToken = null;
 
-    @Override
-    public String shortName() {
-        return NAME;
-    }
-
-    @Override
-    public String packageName() {
-        return TARGET_PKG;
+    public PeopleDailyTarget() {
+        super(NAME, TARGET_PKG);
     }
 
     @Override
@@ -188,7 +182,7 @@ public class PeopleDailyTarget extends SchoolTargetBase {
                 // 1. parseLayoutManager(String str)
                 Method mParseLayout = Xp.findMethod(parserClass, "parseLayoutManager", String.class);
                 if (mParseLayout != null) {
-                    Xp.hook(mParseLayout, chain -> {
+                    hook(mParseLayout, chain -> {
                         String key = (String) chain.getArg(0);
                         if (key != null && key.contains("pd_ad_")) {
                             logOnce("hit: 过滤信息流广告布局管理器 -> " + key);
@@ -209,7 +203,7 @@ public class PeopleDailyTarget extends SchoolTargetBase {
                     Method mParseSection = Xp.findMethod(parserClass, "parseSection", absGroupClass, compBeanClass);
                     Method mGetCompStyle = Xp.findMethod(compBeanClass, "getCompStyle");
                     if (mParseSection != null && mGetCompStyle != null) {
-                        Xp.hook(mParseSection, chain -> {
+                        hook(mParseSection, chain -> {
                             Object compBean = chain.getArg(1);
                             if (compBean != null) {
                                 try {
@@ -537,7 +531,7 @@ public class PeopleDailyTarget extends SchoolTargetBase {
                                         });
                                     }
                                 } else if ("onPointSignInFailed".equals(mName)) {
-                                    logOnce("自动签到接口返回失败: " + (args != null && args.length > 0 ? args[0] : ""));
+                                    logOnce("自动签到接口返回失败");
                                 }
                             } finally {
                                 // 成功回执等写盘结果再释放；失败/异常仍立即释放，旧代号不能影响新请求。

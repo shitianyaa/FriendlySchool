@@ -1,150 +1,32 @@
-package com.yiran.friendlyschool.targets;
-
-/*
- * JMComic3（禁漫）去广告 target。
- *
- * 与易校园 / WakeUp 两个 target 的根本差别：JMComic3 是 Capacitor 混合应用，
- * 广告不在 dex 里，而在 WebView 的 JS 层。
- *
- * 事实来源（不是推测）：APK 里 assets/public/static/js/*.js.map 带完整 sourcesContent，
- * 234 个应用源码文件可逐字还原。据此确认的广告数据流只有一条：
- *
- *   localStorage.adsList     -> GlobalContext.config.ads         -> AdComponent(全部广告位) / Banner
- *   localStorage.adsContent  -> GlobalContext.config.adsContent  -> HeaderAds / 开屏封面 / 详情页中部
- *   服务端 ad_content_all / advertise_all -> FETCH_*_ADS_THUNK -> setConfig(prev => ({...prev, ads}))
- *
- * 广告组件会跳过空素材，消息详情的弹窗容器却有独立的显示状态。
- * 该弹窗没有素材时，由补丁触发其自身的关闭事件，释放焦点和滚动锁。
- *
- * 三条纪律：
- *   1. 拦"出口"不拦"请求"。本 target 不 no-op 任何 App 方法、不让任何请求失败；
- *      广告接口被拦时返回的是 `{"code":200,"data":""}` 这个**成功**响应，App 的
- *      successCallback / resolve 照常触发（它自己解密失败就会把 data 置空，是既有分支），
- *      状态机不会被掐断 —— 这正是易校园开屏卡死那个坑的反面。
- *   2. 禁止静默失效。hook 装上要出声、注入要出声、装不上也要出声。
- *   3. 客户端统一在会员信息副本上设置 ad_free，保留原始登录响应和缓存。
- *      FirstCover 沿用宿主的免广告分支跳过 SecondCover，年龄确认仍需手动操作。
- *      补签使用相同分支，避免等待空广告。个人中心和购买页也会读到免广告标志，
- *      可能显示「超級JM人」，余额、到期时间和等级字段保持原值。
- *
- * v2.3.3（三处修复，详见各自常量/方法的注释）：
- *   - 回读校验改有界重试：服务端签到存在「写后读」传播延迟（实测 ~13s），原先只回读一次
- *     会把已成功的签到误报成 VERIFY_FAIL（还会顺带错写 `__jmCheckin.failDay`）。
- *   - 排队弹窗增加持久化：进程若在「同意18岁」置位前死亡（实测有只活 4s 的进程），
- *     排队内容随进程消失 → 现落盘到 `__jmToast`，下次冷启动同一天补弹，跨天丢弃。
- *   - 冷启动首页空白自愈：清空广告抽掉了 App 里 `coverOpen` 5→6 的广告桥，使一处自身竞态
- *     约一半概率卡在空白 → 现由 `PATCH_JS` 里的 `MutationObserver`（事件驱动）检测并 reload 一次。
- */
+package com.yiran.friendlyschool.targets.jmcomic;
 
 import android.content.Context;
-import android.content.res.AssetManager;
-import android.graphics.Bitmap;
 import android.util.Base64;
-import android.webkit.ServiceWorkerClient;
-import android.webkit.ServiceWorkerController;
 import android.webkit.ValueCallback;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
-import android.webkit.WebViewClient;
 import android.widget.Toast;
-
-import com.yiran.friendlyschool.core.HookContext;
-import com.yiran.friendlyschool.core.SchoolTargetBase;
-import com.yiran.friendlyschool.core.Xp;
-
-import io.github.libxposed.api.XposedInterface;
-
-import org.json.JSONArray;
-import org.json.JSONObject;
-import org.json.JSONTokener;
-
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
+import com.yiran.friendlyschool.core.HookGroup;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
-import java.util.Collections;
 import java.util.Date;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Locale;
-import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
-
 import javax.crypto.Cipher;
 import javax.crypto.spec.SecretKeySpec;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.json.JSONTokener;
 
-public class JMComicTarget extends SchoolTargetBase {
-
-    /** 在模块内再做一次包名收口；真正的门是 LSPosed 的 scope。 */
-    private static final String TARGET_PKG = "com.a7m3p9xv.t6qk2z8.app";
-
-    private static final String NAME = "JMComic3";
-
-    /**
-     * 注入的补丁脚本（正文定义于 {@link JMComicHtmlPatcher#PATCH_JS}，供离线测试共用）。
-     *
-     * 设计要点：
-     *   - 幂等：用 window.__jmAdFree 守卫，<head> 流注入与 onPageStarted / onPageFinished
-     *     重复执行也不会重复安装。
-     *   - 覆盖读取与写入两侧：只清空 localStorage 不够 —— FETCH_*_ADS_THUNK 成功后是直接
-     *     setConfig(...ads) 进 React state 的（不经过 localStorage），所以还要掐掉广告接口，
-     *     否则 React 状态会被服务端重新填满。
-     *   - document-start 必达：此前仅在 onPageStarted 调 evaluateJavascript 存在跨进程异步竞态，
-     *     本地 index.html + <script defer src="main.*.js"> 偶发抢跑。现改以 shouldInterceptRequest
-     *     同步把本脚本插入 <head> 最前，onPageStarted / onPageFinished 保留作离线兜底。
-     */
-    private static final String PATCH_JS = JMComicHtmlPatcher.PATCH_JS;
-
-    /**
-     * 诊断脚本：把"当前文档里补丁状态 / 广告数据大小 / DOM 里真实存在的广告容器数量"回读出来。
-     *
-     * 为什么需要它：本机 logcat 是空的，而 WebView 的 localStorage 落在 leveldb 里、
-     * 且会被 Snappy 压缩，出问题时直接读盘既读不到也读不准。用 evaluateJavascript 的回调把事实
-     * 带回 Java 层再走 Xp.log，是一条不受这两者影响的通道。
-     *
-     * adIframes / adTags 是 DOM 层的事实：AdComponent 每渲染一个广告位就产生一个
-     * title="frame-<adKey>" 的 iframe，adTag=true 时还会产生 id="<adKey>_tag" 的 "AD" 角标。
-     * 两者都为 0 才算"界面上真的没有广告"。
-     */
-    private static final String DIAG_JS =
-            "(function(){try{var l=window.localStorage;"
-            + "var raw=l.getItem('adsList');var rc=l.getItem('adsContent');"
-            + "var nk=0;try{nk=Object.keys(JSON.parse(raw||'{}')).length}catch(e){nk=-1}"
-            + "var mi=null;try{mi=JSON.parse(l.getItem('memberInfo')||'null')}catch(e){}"
-            + "var bt='';try{bt=(document.body&&document.body.innerText)||''}catch(e){}"
-            + "var ti=bt.indexOf('JM\u4eba');"
-            + "var tier=(ti>=0)?bt.slice(Math.max(0,ti-14),ti+4).replace(/\\s+/g,' '):'';"
-            + "var ifr=document.querySelectorAll(\"iframe[title^='frame-']\").length;"
-            + "var tg=document.querySelectorAll(\"span[id$='_tag']\").length;"
-            + "var ci=0;try{var imgs=document.querySelectorAll('div.z-50 img');"
-            + "for(var i=0;i<imgs.length;i++){var sr=imgs[i].getAttribute('src')||'';"
-            + "if(sr&&sr.indexOf('/images/')<0&&sr.indexOf('loading.gif')<0){ci++}}}catch(e){}"
-            + "var db=0;try{var sp=document.querySelectorAll('span');"
-            + "for(var j=0;j<sp.length;j++){if(((sp[j].textContent||'').trim())==='AD'){db++}}}catch(e){}"
-            + "var cl=0;try{cl=document.querySelectorAll('div.z-50 a[target=\"_blank\"]').length}catch(e){}"
-            + "var ch=(bt.indexOf('\u95dc\u9589\u5ee3\u544a')>=0||bt.indexOf('\u5173\u95ed\u5e7f\u544a')>=0);"
-            + "var ab=(bt.indexOf('\u5df2\u6eff18\u6b72')>=0||bt.indexOf('\u5df2\u6ee118\u5c81')>=0);"
-            + "var cd=false;try{cd=!!window.sessionStorage.getItem('state')}catch(e){}"
-            + "return JSON.stringify({patched:!!window.__jmAdFree,adsKeys:nk,"
-            + "adFree:!!(mi&&mi.ad_free),realAdFree:window.__jmRealAdFree,jwt:!!l.getItem('jwttoken'),"
-            + "tier:tier,covers:cd,closeHint:ch,ageBtn:ab,adsListLen:(raw?raw.length:0),"
-            + "adsContentLen:(rc?rc.length:0),adIframes:ifr,adTags:tg,adImgs:ci,domAd:db,adLinks:cl,"
-            + "blkFetch:(window.__jmBlk||0),authHits:(window.__jmAuthAdFreeHits||0),"
-            + "url:String(location.href).slice(0,80)});"
-            + "}catch(e){return JSON.stringify({err:String(e)})}})()";
-
-    /** 采样：每 3s 一次，最多 100 次（约 5 分钟），只在结论变化时落日志（diagnose 用 logOnce）。 */
-    private static final long SAMPLE_INTERVAL_MS = 3000L;
-    private static final int SAMPLE_MAX = 100;
+/** 签到会话、回读验证和延迟通知。 */
+final class JMComicCheckIn extends HookGroup {
+    JMComicCheckIn() {
+        super(JMComicTarget.NAME);
+    }
 
     // =======================================================================
     // 自动每日签到（v1.7）
@@ -245,19 +127,6 @@ public class JMComicTarget extends SchoolTargetBase {
             + "return JSON.stringify({apiUrl:l.getItem('apiUrl')||'',jwt:jw,lang:l.getItem('lang')||'TW',"
             + "s:mi.s||'',uid:String(mi.uid||''),name:String(mi.username||''),covers:cd,failDay:fd,toast:td,toastDay:tday});"
             + "}catch(e){return JSON.stringify({err:String(e)})}})()";
-
-    private volatile int samplesLeft = 0;
-    private volatile boolean samplingChain = false;
-
-    /** install 在 handleLoadPackage 里只调一次，这里再守一道，防止重复挂。 */
-    private volatile boolean hooksInstalled = false;
-
-    /** 去重已挂钩的具体 shouldInterceptRequest / setServiceWorkerClient 方法，避免子类覆盖继承链重复挂载。 */
-    private final Set<Method> hookedInterceptMethods =
-            Collections.synchronizedSet(new HashSet<Method>());
-    private final Set<Method> hookedSwSetters =
-            Collections.synchronizedSet(new HashSet<Method>());
-
     /** 签到每个进程只尝试一次（onPageFinished 会多次触发）。 */
     private final AtomicBoolean checkInStarted = new AtomicBoolean(false);
 
@@ -275,432 +144,6 @@ public class JMComicTarget extends SchoolTargetBase {
 
     /** 调试弹窗只弹一次。 */
     private volatile boolean debugToastShown = false;
-
-    @Override
-    public String shortName() {
-        return NAME;
-    }
-
-    @Override
-    public String packageName() {
-        return TARGET_PKG;
-    }
-
-    /**
-     * 挂 WebView 生命周期出口。
-     *
-     * 为什么挂 WebViewClient 而不是 Capacitor 自己的类：Capacitor 的类名被 R8 混淆成
-     * com.getcapacitor.q 这种，随版本会变；而 com.getcapacitor.q#onPageStarted /
-     * onPageFinished 都 **invoke-super**（已 static 确认：q.smali 第 114 行、第 33 行），
-     * 所以挂基类 android.webkit.WebViewClient 一定能命中，且不受混淆影响。
-     *
-     * 注意 AndroidManifest 里 targetSdk 是 35，但 targetSdk 37 的设备上
-     * onPageStarted(WebView, String, Bitmap) 仍是 WebViewClient 的公开签名，未变。
-     */
-    @Override
-    public void install(HookContext ctx) {
-        if (hooksInstalled) {
-            return;
-        }
-        hooksInstalled = true;
-
-        hookSetWebViewClient();
-        hookServiceWorkerController();
-        hookPageStarted();
-        hookPageFinished();
-    }
-
-    private volatile AssetManager hostAssets;
-
-    /**
-     * 通过框架公开入口 {@code WebView#setWebViewClient} 捕获运行时实际传入的
-     * {@code WebViewClient} 具体类（如 Capacitor 的混淆子类），对其 {@code shouldInterceptRequest}
-     * 挂载零竞态 HTML 流注入与原生广告拦截，避免依赖混淆类名或因未调 super 漏钩。
-     */
-    private void hookSetWebViewClient() {
-        try {
-            Method m = Xp.findMethod(WebView.class, "setWebViewClient", WebViewClient.class);
-            if (m == null) {
-                throw new NoSuchMethodException("WebView#setWebViewClient(WebViewClient)");
-            }
-            Xp.hook(m, chain -> {
-                Object arg = chain.getArgs().isEmpty() ? null : chain.getArg(0);
-                if (arg instanceof WebViewClient) {
-                    hostAssets = ((WebView) chain.getThisObject()).getContext().getAssets();
-                    hookShouldIntercept(arg.getClass(), "WebViewClient", 1,
-                            WebView.class, WebResourceRequest.class);
-                }
-                return chain.proceed();
-            });
-            log("hook installed: WebView#setWebViewClient");
-        } catch (Throwable t) {
-            log("hook FAILED: WebView#setWebViewClient : " + t);
-        }
-    }
-
-    /**
-     * Capacitor 会为 Service Worker 注册独立拦截器（{@code ServiceWorkerClient}）；
-     * {@code ServiceWorkerController#setServiceWorkerClient} 在 SDK 中为 abstract 方法不能直接挂，
-     * 因此先挂静态 {@code getInstance()} 拿到具体实现类再挂其 setter。
-     */
-    private void hookServiceWorkerController() {
-        try {
-            Method m = Xp.findMethod(ServiceWorkerController.class, "getInstance");
-            if (m == null) {
-                throw new NoSuchMethodException("ServiceWorkerController#getInstance()");
-            }
-            Xp.hook(m, chain -> {
-                Object ctrl = chain.proceed();
-                if (ctrl != null) {
-                    hookSetServiceWorkerClient(ctrl.getClass());
-                }
-                return ctrl;
-            });
-            log("hook installed: ServiceWorkerController#getInstance");
-        } catch (Throwable t) {
-            log("hook FAILED: ServiceWorkerController#getInstance : " + t);
-        }
-    }
-
-    private void hookSetServiceWorkerClient(Class<?> ctrlClass) {
-        try {
-            Method m = Xp.findMethod(ctrlClass, "setServiceWorkerClient", ServiceWorkerClient.class);
-            if (m == null || Modifier.isAbstract(m.getModifiers())) {
-                log("hook FAILED: " + ctrlClass.getName() + "#setServiceWorkerClient 不可用");
-                return;
-            }
-            if (!hookedSwSetters.add(m)) {
-                return;
-            }
-            try {
-                Xp.hook(m, chain -> {
-                    Object arg = chain.getArgs().isEmpty() ? null : chain.getArg(0);
-                    if (arg instanceof ServiceWorkerClient) {
-                        hookShouldIntercept(arg.getClass(), "ServiceWorkerClient", 0,
-                                WebResourceRequest.class);
-                    }
-                    return chain.proceed();
-                });
-            } catch (Throwable t) {
-                // hook 失败必须把去重占位释放，否则下次 getInstance 会因“已处理”而静默跳过
-                hookedSwSetters.remove(m);
-                throw t;
-            }
-            log("hook installed: " + ctrlClass.getName() + "#setServiceWorkerClient");
-        } catch (Throwable t) {
-            log("hook FAILED: " + ctrlClass.getName() + "#setServiceWorkerClient : " + t);
-        }
-    }
-
-    private void hookShouldIntercept(final Class<?> clientClass, final String kind,
-                                     final int reqArgIndex, Class<?>... params) {
-        try {
-            Method m = Xp.findMethod(clientClass, "shouldInterceptRequest", params);
-            if (m == null || Modifier.isAbstract(m.getModifiers())) {
-                log("hook FAILED: " + kind + "#shouldInterceptRequest on " + clientClass.getName());
-                return;
-            }
-            if (!hookedInterceptMethods.add(m)) {
-                return;
-            }
-            try {
-                Xp.hook(m, chain -> handleInterceptRequest(chain, reqArgIndex, kind));
-            } catch (Throwable t) {
-                // hook 失败必须把去重占位释放，否则后续 setWebViewClient 会因“已处理”而静默跳过
-                hookedInterceptMethods.remove(m);
-                throw t;
-            }
-            log("hook installed: " + kind + "#shouldInterceptRequest on " + m.getDeclaringClass().getName());
-        } catch (Throwable t) {
-            log("hook FAILED: " + kind + "#shouldInterceptRequest on " + clientClass.getName() + " : " + t);
-        }
-    }
-
-    private Object handleInterceptRequest(XposedInterface.Chain chain, int reqArgIndex, String where)
-            throws Throwable {
-        WebResourceRequest req = null;
-        if (chain.getArgs().size() > reqArgIndex) {
-            Object raw = chain.getArg(reqArgIndex);
-            if (raw instanceof WebResourceRequest) {
-                req = (WebResourceRequest) raw;
-            }
-        }
-        if (req != null && req.getUrl() != null) {
-            String url = req.getUrl().toString();
-            if (!req.isForMainFrame() && JMComicHtmlPatcher.isAdApiUrl(url)) {
-                WebResourceResponse blocked = buildBlockedAdResponse(req, url, where);
-                if (blocked != null) {
-                    return blocked;
-                }
-            }
-        }
-        Object res = chain.proceed();
-        if (res instanceof WebResourceResponse && req != null && req.getUrl() != null) {
-            return patchLocalResponse(req.getUrl().toString(), (WebResourceResponse) res, where);
-        }
-        return res;
-    }
-
-    private WebResourceResponse buildBlockedAdResponse(WebResourceRequest req, String url, String where) {
-        try {
-            boolean isPreflight = "OPTIONS".equalsIgnoreCase(req.getMethod());
-            Map<String, String> headers = JMComicHtmlPatcher.buildCorsHeaders(
-                    req.getRequestHeaders(), isPreflight);
-            logOnce("native ad blocked at " + where + ": " + JMComicHtmlPatcher.redactUrl(url));
-            if (isPreflight) {
-                return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content",
-                        headers, new ByteArrayInputStream(new byte[0]));
-            }
-            byte[] payload = JMComicHtmlPatcher.EMPTY_ADS_JSON.getBytes("UTF-8");
-            return new WebResourceResponse("application/json", "UTF-8", 200, "OK",
-                    headers, new ByteArrayInputStream(payload));
-        } catch (Throwable t) {
-            log("native ad block FAILED at " + where + " : " + t);
-            return null;
-        }
-    }
-
-    private WebResourceResponse patchLocalResponse(String url, WebResourceResponse resp, String where) {
-        boolean script = JMComicHtmlPatcher.isStartupScript(url, resp.getStatusCode());
-        if (!script && !JMComicHtmlPatcher.isTargetHtmlCandidate(url, resp.getMimeType(), resp.getStatusCode())) {
-            return resp;
-        }
-        // 注入以 UTF-8 解码/编码；响应声明了其它字符集时宁可跳过，也不能把整页转成乱码。
-        // 此分支尚未读取流，直接返回原响应是安全的。
-        String encoding = resp.getEncoding();
-        if (!JMComicHtmlPatcher.isUtf8CompatibleEncoding(encoding)) {
-            logOnce("html inject skipped at " + where + " (non-UTF-8 encoding: " + encoding + ")");
-            return resp;
-        }
-        InputStream data = resp.getData();
-        if (data == null) {
-            return resp;
-        }
-        if (script) return patchMainAsset(url, resp, where);
-        byte[] original;
-        try {
-            original = readBytes(data);
-        } catch (Throwable t) {
-            // 流已被部分消费，无法安全重建；只能返回原响应并出声。
-            log("html inject FAILED at " + where + " (read) : " + t);
-            return resp;
-        }
-        byte[] patched = original;
-        try {
-            patched = JMComicHtmlPatcher.injectScriptIntoHtml(original, PATCH_JS);
-        } catch (Throwable t) {
-            // 关键：原流已读完并关闭，必须用 original 重建响应，不能返回原 resp（否则白屏）。
-            log("html inject FAILED at " + where + " (patch) : " + t);
-        }
-        if (patched != original) {
-            logOnce("patched at " + where + " (" + JMComicHtmlPatcher.redactUrl(url) + ")");
-        }
-        return rebuildHtmlResponse(resp, patched, where);
-    }
-
-    // 独立读取 APK 内同一哈希的资源。读取或改写失败时，WebView 仍可消费原响应。
-    private WebResourceResponse patchMainAsset(String url, WebResourceResponse resp, String where) {
-        AssetManager assets = hostAssets;
-        if (assets == null) return resp;
-        WebResourceResponse replacement;
-        try {
-            byte[] original = readBytes(assets.open(JMComicHtmlPatcher.MAIN_ASSET));
-            byte[] patched = JMComicHtmlPatcher.patchStartupScript(url, original);
-            if (patched == original) {
-                logOnce("startup script unchanged at " + where);
-                return resp;
-            }
-            Map<String, String> headers = new HashMap<>();
-            if (resp.getResponseHeaders() != null) headers.putAll(resp.getResponseHeaders());
-            headers.keySet().removeIf("Content-Length"::equalsIgnoreCase);
-            replacement = new WebResourceResponse(resp.getMimeType(),
-                    resp.getEncoding(), 200, "OK", headers, new ByteArrayInputStream(patched));
-        } catch (Throwable t) {
-            logOnce("startup script skipped at " + where + ": " + t);
-            return resp;
-        }
-        try {
-            resp.getData().close();
-        } catch (Exception ignored) {
-            // 新响应已就绪。
-        }
-        logOnce("startup script patched at " + where);
-        return replacement;
-    }
-
-    /** 用已读出的字节重建 HTML 响应；构造失败时保留原响应（此时流已空，属极端情形）。 */
-    private WebResourceResponse rebuildHtmlResponse(WebResourceResponse resp, byte[] body, String where) {
-        try {
-            String encoding = resp.getEncoding();
-            if (encoding == null || encoding.trim().isEmpty()) {
-                encoding = "UTF-8";
-            }
-            int status = resp.getStatusCode();
-            if (status == 0) {
-                status = 200;
-            }
-            String reason = resp.getReasonPhrase();
-            if (reason == null || reason.trim().isEmpty()) {
-                reason = "OK";
-            }
-            return new WebResourceResponse(resp.getMimeType(), encoding, status, reason,
-                    resp.getResponseHeaders(), new ByteArrayInputStream(body));
-        } catch (Throwable t) {
-            log("html rebuild FAILED at " + where + " : " + t);
-            return resp;
-        }
-    }
-
-    private void hookPageStarted() {
-        try {
-            Method m = Xp.findMethod(WebViewClient.class, "onPageStarted",
-                    WebView.class, String.class, Bitmap.class);
-            if (m == null) {
-                throw new NoSuchMethodException("WebViewClient#onPageStarted(WebView,String,Bitmap)");
-            }
-            Xp.hook(m, chain -> {
-                Object result = chain.proceed();
-                inject(asWebView(chain), "onPageStarted");
-                return result;
-            });
-            log("hook installed: WebViewClient#onPageStarted");
-        } catch (Throwable t) {
-            // 装不上必须出声：这一条静默就等于整个 target 什么都没做。
-            log("hook FAILED: WebViewClient#onPageStarted : " + t);
-        }
-    }
-
-    private void hookPageFinished() {
-        try {
-            Method m = Xp.findMethod(WebViewClient.class, "onPageFinished",
-                    WebView.class, String.class);
-            if (m == null) {
-                throw new NoSuchMethodException("WebViewClient#onPageFinished(WebView,String)");
-            }
-            Xp.hook(m, chain -> {
-                Object result = chain.proceed();
-                WebView wv = asWebView(chain);
-                inject(wv, "onPageFinished");
-                diagnose(wv);
-                scheduleSampling(wv);
-                autoCheckIn(wv);
-                return result;
-            });
-            log("hook installed: WebViewClient#onPageFinished");
-        } catch (Throwable t) {
-            log("hook FAILED: WebViewClient#onPageFinished : " + t);
-        }
-    }
-
-    private static WebView asWebView(io.github.libxposed.api.XposedInterface.Chain chain) {
-        if (chain.getArgs().isEmpty()) {
-            return null;
-        }
-        Object a0 = chain.getArg(0);
-        return (a0 instanceof WebView) ? (WebView) a0 : null;
-    }
-
-    /**
-     * 把补丁脚本送进页面。
-     *
-     * onPageStarted / onPageFinished 都在主线程回调，evaluateJavascript 要求主线程，所以直接调用。
-     */
-    private void inject(WebView wv, String where) {
-        if (wv == null) {
-            logOnce("inject skipped at " + where + ": 第 0 个参数不是 WebView");
-            return;
-        }
-        try {
-            wv.evaluateJavascript(PATCH_JS, null);
-            logOnce("js injected at " + where);
-        } catch (Throwable t) {
-            log("js inject FAILED at " + where + " : " + t);
-        }
-    }
-
-    /**
-     * 回读页面事实并写进模块日志。
-     *
-     * 页面加载次数很少（本机实测一次启动 1–3 次），每次打一行不会刷屏；
-     * 同一份结论只打一次（logOnce），避免重复状态把日志顶掉。
-     */
-    private void diagnose(final WebView wv) {
-        if (wv == null) {
-            return;
-        }
-        try {
-            wv.evaluateJavascript(DIAG_JS, new ValueCallback<String>() {
-                @Override
-                public void onReceiveValue(String value) {
-                    logOnce("diag: " + value);
-                    // 顺便用同一个回读结果判断「同意18岁」位是否已置位（不额外开通道）
-                    JSONObject d = parseJsResult(value, "diag");
-                    if (d != null && d.optBoolean("covers")) {
-                        onCoversDone(wv, "diag 报 state 已置位");
-                    }
-                    // 重试时机以「登录真的回来了」为准，而不是「封面走完」为准：
-                    // 实测 App 启动存在 clearAuth → 明文自动重登 的窗口（3~55s 不等），
-                    // 封面走完时很可能还落在窗口里，那一刻重试会白废掉唯一一次机会 → 当次漏签。
-                    if (d != null && d.optBoolean("jwt")) {
-                        retryIfPending(wv, "diag 报 jwt=true（登录已回来）");
-                    }
-                }
-            });
-        } catch (Throwable t) {
-            log("diag FAILED: " + t);
-        }
-    }
-
-    /**
-     * 有界采样。
-     *
-     * 为什么需要：JMComic3 是 SPA，react-router 站内跳转**不触发** onPageFinished，
-     * 所以只看 onPageFinished 就永远看不到站内任何一页（详情页 / 阅读页 / 「我的」）的真实状态。
-     * 这里在每次整页加载后开一条有界的采样链：每 3s 回读一次，最多 100 次
-     * （约 5 分钟：每 3s × 100 次）后自行停下；因为 diagnose 内部用 logOnce，同一份结论只会落一行，
-     * 所以不会刷屏（探针不得刷爆日志）。
-     */
-    private void scheduleSampling(final WebView wv) {
-        if (wv == null) {
-            return;
-        }
-        samplesLeft = SAMPLE_MAX;
-        if (samplingChain) {
-            return;
-        }
-        samplingChain = true;
-        try {
-            wv.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    try {
-                        if (samplesLeft > 0) {
-                            samplesLeft--;
-                            diagnose(wv);
-                            wv.postDelayed(this, SAMPLE_INTERVAL_MS);
-                        } else {
-                            samplingChain = false;
-                            // 兜底：采样链跑完还没等到同意位（用户一直停在封面 / 没点同意），
-                            // 就把排队的弹窗按边界弹一次 —— 宁可弹得晚，也不能静默丢掉。
-                            onCoversDone(wv, "采样链结束兜底");
-                            retryIfPending(wv, "采样链结束兜底");
-                        }
-                    } catch (Throwable t) {
-                        samplingChain = false;
-                        log("sampling stopped: " + t);
-                    }
-                }
-            }, SAMPLE_INTERVAL_MS);
-        } catch (Throwable t) {
-            samplingChain = false;
-            log("scheduleSampling FAILED: " + t);
-        }
-    }
-
-    // =======================================================================
-    // 自动每日签到
-    // =======================================================================
-
     /**
      * 在页面加载完成后，用 App 自己的会话去调 App 自己的签到接口。
      *
@@ -714,7 +157,7 @@ public class JMComicTarget extends SchoolTargetBase {
      *   3. **回读才算数**。服务端回包只是"主张"：最后一定再读一次 /daily，看到今天的格子
      *      真的变成 signed=true 才报 VERIFY_OK，否则报 VERIFY_FAIL（禁止静默失效）。
      */
-    private void autoCheckIn(final WebView wv) {
+    void autoCheckIn(final WebView wv) {
         if (!AUTO_CHECK_IN) {
             logOnce("checkin: 已由 AUTO_CHECK_IN=false 关闭");
             return;
@@ -744,7 +187,7 @@ public class JMComicTarget extends SchoolTargetBase {
                         return;
                     }
                     if (sess.has("err")) {
-                        log("checkin: 会话读取异常 -> " + sess.optString("err"));
+                        log("checkin: 会话读取异常 -> " + "脚本异常");
                         return;
                     }
                     if (isRetry) {
@@ -842,7 +285,7 @@ public class JMComicTarget extends SchoolTargetBase {
             boolean dup = msg.contains("已經簽到") || msg.contains("已经签到");
             boolean ok = r2 != null && r2.optInt("code") == 200 && !dup;
             log("checkin: 签到回包 code=" + (r2 == null ? "?" : r2.optInt("code"))
-                    + " dup=" + dup + " msg=" + msg);
+                    + " dup=" + dup);
             justSigned = ok;
             if (ok) {
                 signedMsg = msg;
@@ -909,8 +352,7 @@ public class JMComicTarget extends SchoolTargetBase {
         JSONObject d = asObject(r == null ? null : r.opt("data"));
         String msg = d == null ? "" : d.optString("msg", "");
         log("checkin: 全签奖励 code=" + (r == null ? "?" : r.optInt("code"))
-                + " status=" + (d == null ? "?" : d.optString("status"))
-                + " msg=" + msg);
+                + " status=" + (d == null ? "?" : d.optString("status")));
         // 只有服务端明确说 ok 才弹，避免把失败态误当成领奖成功
         if (d != null && "ok".equals(d.optString("status"))) {
             toast(wv, "全签奖励：" + (msg.length() == 0 ? "已领取" : msg));
@@ -931,11 +373,11 @@ public class JMComicTarget extends SchoolTargetBase {
      */
     private void toast(WebView wv, String text) {
         if (!TOAST_CHECKIN) {
-            log("checkin: toast(已关) -> " + text);
+            log("checkin: toast(已关)");
             return;
         }
         pendingToast.set(text);
-        log("checkin: toast 排队 -> " + text);
+        log("checkin: toast 排队");
         writePendingToast(wv, text);
         flushToast(wv, coversDoneSeen);
     }
@@ -971,7 +413,7 @@ public class JMComicTarget extends SchoolTargetBase {
                     }
                 }
             });
-            log("checkin: toast -> " + text);
+            log("checkin: toast");
             clearPendingToast(wv);
         } catch (Throwable t) {
             pendingToast.set(text);      // 派发失败就放回去，下一次 tick 还会试
@@ -1002,7 +444,7 @@ public class JMComicTarget extends SchoolTargetBase {
         }
         if (pendingToast.get() == null) {
             pendingToast.set(text);
-            log("checkin: 恢复上次未弹出的提醒 -> " + text);
+            log("checkin: 恢复上次未弹出的提醒");
             flushToast(wv, coversDoneSeen);
         }
     }
@@ -1060,7 +502,7 @@ public class JMComicTarget extends SchoolTargetBase {
      * 注意：**重试不在这里**（2026-10-01 改）—— 早做那次若跳过，重试以 diag 回读
      * 报 `jwt=true` 为准触发，见 {@link #retryIfPending}。
      */
-    private void onCoversDone(final WebView wv, String why) {
+    void onCoversDone(final WebView wv, String why) {
         if (!coversDoneSeen) {
             coversDoneSeen = true;
             log("checkin: 封面已走完（" + why + "）");
@@ -1077,7 +519,7 @@ public class JMComicTarget extends SchoolTargetBase {
      *   1. diag 回读报 `jwt:true` —— 登录真的回来了，立刻做；
      *   2. 采样链跑完（约 5 分钟）—— 兜底，宁可晚也不能静默不试。
      */
-    private void retryIfPending(final WebView wv, String why) {
+    void retryIfPending(final WebView wv, String why) {
         if (!retryAfterCovers) {
             return;
         }
@@ -1177,7 +619,7 @@ public class JMComicTarget extends SchoolTargetBase {
                 String dec = aesDecrypt((String) data, key);
                 if (dec == null) {
                     o.put("_decrypt", false);
-                    log("checkin: 回包解密失败（密钥/口径变了？）path=" + pathAndQuery);
+                    log("checkin: 回包解密失败（密钥/口径变了？）path=" + pathAndQuery.split("[?]", 2)[0]);
                 } else {
                     o.put("_decrypt", true);
                     JSONObject inner = null;
@@ -1190,7 +632,7 @@ public class JMComicTarget extends SchoolTargetBase {
             }
             return o;
         } catch (Throwable t) {
-            log("checkin: 请求失败 path=" + pathAndQuery + " -> " + t);
+            log("checkin: 请求失败 path=" + pathAndQuery.split("[?]", 2)[0] + " -> " + t.getClass().getSimpleName());
             return null;
         } finally {
             if (c != null) {
@@ -1222,34 +664,14 @@ public class JMComicTarget extends SchoolTargetBase {
         }
         return sb.toString();
     }
-
-    private static byte[] readBytes(InputStream is) throws Exception {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
-        int n;
-        try {
-            while ((n = is.read(buf)) != -1) {
-                if (n > 0) {
-                    bos.write(buf, 0, n);
-                }
-            }
-        } finally {
-            try {
-                is.close();
-            } catch (Throwable ignored) {
-            }
-        }
-        return bos.toByteArray();
-    }
-
     private static String readAll(InputStream is) throws Exception {
-        return new String(readBytes(is), "UTF-8");
+        return new String(JMComicTarget.readBytes(is), "UTF-8");
     }
 
     // ------------------------------------------------------------ 小工具
 
     /** evaluateJavascript 的回调值是"被 JS 字符串字面量包住"的结果，先解一层再当 JSON 用。 */
-    private JSONObject parseJsResult(String value, String label) {
+    JSONObject parseJsResult(String value, String label) {
         if (value == null || "null".equals(value) || value.length() == 0) {
             log(label + ": 页面返回空（脚本没跑或被 CSP 挡了）");
             return null;
@@ -1265,7 +687,7 @@ public class JMComicTarget extends SchoolTargetBase {
         try {
             return new JSONObject(json);
         } catch (Throwable t) {
-            log(label + ": 结果不是 JSON -> " + value);
+            log(label + ": 非 JSON 回调，已忽略");
             return null;
         }
     }
@@ -1324,7 +746,7 @@ public class JMComicTarget extends SchoolTargetBase {
             return "null（请求异常，见上一行）";
         }
         return "http=" + o.opt("_http") + " code=" + o.opt("code")
-                + " decrypt=" + o.opt("_decrypt") + " data=" + String.valueOf(o.opt("data")).substring(0, Math.min(120, String.valueOf(o.opt("data")).length()));
+                + " decrypt=" + o.opt("_decrypt");
     }
 
     private static final String UA =

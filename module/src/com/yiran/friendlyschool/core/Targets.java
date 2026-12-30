@@ -2,11 +2,11 @@ package com.yiran.friendlyschool.core;
 
 import com.yiran.friendlyschool.targets.CoolApkTarget;
 import com.yiran.friendlyschool.targets.GybkTarget;
-import com.yiran.friendlyschool.targets.JMComicTarget;
+import com.yiran.friendlyschool.targets.jmcomic.JMComicTarget;
 import com.yiran.friendlyschool.targets.PeopleDailyTarget;
 import com.yiran.friendlyschool.targets.QuZhiCampusTarget;
-import com.yiran.friendlyschool.targets.WakeUpTarget;
-import com.yiran.friendlyschool.targets.YiCampusTarget;
+import com.yiran.friendlyschool.targets.wakeup.WakeUpTarget;
+import com.yiran.friendlyschool.targets.yicampus.YiCampusTarget;
 
 /**
  * 目标注册表 —— 本模块唯一的“往后加东西”的地方。
