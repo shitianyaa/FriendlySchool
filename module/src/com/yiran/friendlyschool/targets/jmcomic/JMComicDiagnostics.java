@@ -89,11 +89,10 @@ final class JMComicDiagnostics extends HookGroup {
                     if (d != null && d.optBoolean("covers")) {
                         checkIn.onCoversDone(wv, "diag 报 state 已置位");
                     }
-                    // 重试时机以「登录真的回来了」为准，而不是「封面走完」为准：
-                    // 实测 App 启动存在 clearAuth → 明文自动重登 的窗口（3~55s 不等），
-                    // 封面走完时很可能还落在窗口里，那一刻重试会白废掉唯一一次机会 → 当次漏签。
-                    if (d != null && d.optBoolean("jwt")) {
-                        checkIn.retryIfPending(wv, "diag 报 jwt=true（登录已回来）");
+                    // 同时跟踪 clearAuth(jwt=false) 与自动重登完成(jwt=true)：
+                    // 既覆盖「首轮取会话时还未登录」，也覆盖「首轮抢跑拿到旧 jwt，随后被 clearAuth 清空再重登」的竞态。
+                    if (d != null && d.has("jwt")) {
+                        checkIn.onDiagJwtState(wv, d.optBoolean("jwt"));
                     }
                 }
             });

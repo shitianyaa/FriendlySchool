@@ -4,6 +4,7 @@ import com.yiran.friendlyschool.targets.CoolApkTarget;
 import com.yiran.friendlyschool.targets.GybkTarget;
 import com.yiran.friendlyschool.targets.jmcomic.JMComicTarget;
 import com.yiran.friendlyschool.targets.PeopleDailyTarget;
+import com.yiran.friendlyschool.targets.picacg.PicaComicTarget;
 import com.yiran.friendlyschool.targets.QuZhiCampusTarget;
 import com.yiran.friendlyschool.targets.wakeup.WakeUpTarget;
 import com.yiran.friendlyschool.targets.yicampus.YiCampusTarget;
@@ -22,6 +23,7 @@ public final class Targets {
             new CoolApkTarget(),
             new PeopleDailyTarget(),
             new QuZhiCampusTarget(),
+            new PicaComicTarget(),
     };
 
     private Targets() {
