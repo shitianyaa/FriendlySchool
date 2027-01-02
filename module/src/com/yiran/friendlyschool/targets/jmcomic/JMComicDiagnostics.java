@@ -27,11 +27,23 @@ final class JMComicDiagnostics extends HookGroup {
      * title="frame-<adKey>" 的 iframe，adTag=true 时还会产生 id="<adKey>_tag" 的 "AD" 角标。
      * 两者都为 0 才算"界面上真的没有广告"。
      */
+    /**
+     * 解析 localStorage.jwttoken（兼容 JSON 编码空串 "" / null / 裸串）并计算不落日志的短指纹，
+     * 供诊断脚本与签到取会话脚本复用，确保两次 3s 采样之间完成清会话与重登也能识别换 token。
+     */
+    static final String JWT_EXTRACT_JS =
+            "var jr=l.getItem('jwttoken');var jw='';"
+            + "if(jr&&jr!=='null'&&jr!=='\"\"'){try{var jp=JSON.parse(jr);jw=(typeof jp==='string')?jp:''}catch(e){jw=jr}}"
+            + "var jf='';if(jw){var h1=2166136261,h2=5381;"
+            + "for(var k=0;k<jw.length;k++){var ch=jw.charCodeAt(k);h1=Math.imul(h1^ch,16777619);h2=((h2<<5)+h2)^ch}"
+            + "jf=(h1>>>0).toString(16)+':'+(h2>>>0).toString(16)}";
+
     private static final String DIAG_JS =
             "(function(){try{var l=window.localStorage;"
             + "var raw=l.getItem('adsList');var rc=l.getItem('adsContent');"
             + "var nk=0;try{nk=Object.keys(JSON.parse(raw||'{}')).length}catch(e){nk=-1}"
             + "var mi=null;try{mi=JSON.parse(l.getItem('memberInfo')||'null')}catch(e){}"
+            + JWT_EXTRACT_JS
             + "var bt='';try{bt=(document.body&&document.body.innerText)||''}catch(e){}"
             + "var ifr=document.querySelectorAll(\"iframe[title^='frame-']\").length;"
             + "var tg=document.querySelectorAll(\"span[id$='_tag']\").length;"
@@ -45,7 +57,7 @@ final class JMComicDiagnostics extends HookGroup {
             + "var ab=(bt.indexOf('\u5df2\u6eff18\u6b72')>=0||bt.indexOf('\u5df2\u6ee118\u5c81')>=0);"
             + "var cd=false;try{cd=!!window.sessionStorage.getItem('state')}catch(e){}"
             + "return JSON.stringify({patched:!!window.__jmAdFree,adsKeys:nk,"
-            + "adFree:!!(mi&&mi.ad_free),realAdFree:window.__jmRealAdFree,jwt:!!l.getItem('jwttoken'),"
+            + "adFree:!!(mi&&mi.ad_free),realAdFree:window.__jmRealAdFree,jwt:!!jw,jwtFp:jf,"
             + "covers:cd,closeHint:ch,ageBtn:ab,adsListLen:(raw?raw.length:0),"
             + "adsContentLen:(rc?rc.length:0),adIframes:ifr,adTags:tg,adImgs:ci,domAd:db,adLinks:cl,"
             + "blkFetch:(window.__jmBlk||0),authHits:(window.__jmAuthAdFreeHits||0),"
@@ -89,10 +101,10 @@ final class JMComicDiagnostics extends HookGroup {
                     if (d != null && d.optBoolean("covers")) {
                         checkIn.onCoversDone(wv, "diag 报 state 已置位");
                     }
-                    // 同时跟踪 clearAuth(jwt=false) 与自动重登完成(jwt=true)：
-                    // 既覆盖「首轮取会话时还未登录」，也覆盖「首轮抢跑拿到旧 jwt，随后被 clearAuth 清空再重登」的竞态。
+                    // 同时跟踪 clearAuth(jwt=false) 与自动重登换 token(jwt=true + jwtFp 变化)：
+                    // 既覆盖采样命中 jwt=false，也覆盖 clearAuth 与重登全部发生在两次 3s 采样之间的场景。
                     if (d != null && d.has("jwt")) {
-                        checkIn.onDiagJwtState(wv, d.optBoolean("jwt"));
+                        checkIn.onDiagJwtState(wv, d.optBoolean("jwt"), d.optString("jwtFp", ""));
                     }
                 }
             });

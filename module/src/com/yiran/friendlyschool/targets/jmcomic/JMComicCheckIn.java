@@ -93,6 +93,8 @@ final class JMComicCheckIn extends HookGroup {
      */
     private static final String LS_TOAST = "__jmToast";
 
+    private static final String FAIL_TOAST_TEXT = "自动签到失败：服务端未记录（详见模块日志）";
+
     /**
      * 回读校验的有界重试（v2.3.3）。
      *
@@ -147,11 +149,11 @@ final class JMComicCheckIn extends HookGroup {
     private static final String CHECKIN_JS =
             "(function(){try{var l=window.localStorage;var mi={};"
             + "try{mi=JSON.parse(l.getItem('memberInfo')||'{}')||{}}catch(e){}"
-            + "var jw='';try{jw=JSON.parse(l.getItem('jwttoken')||'\"\"')||''}catch(e){}"
+            + JMComicDiagnostics.JWT_EXTRACT_JS
             + "var fd='';try{var o=JSON.parse(l.getItem('" + LS_CHECKIN + "')||'{}');fd=(o&&o.failDay)||''}catch(e){}"
             + "var td='';var tday='';try{var o2=JSON.parse(l.getItem('" + LS_TOAST + "')||'{}');td=(o2&&o2.text)||'';tday=(o2&&o2.day)||''}catch(e){}"
             + "var cd=false;try{cd=!!window.sessionStorage.getItem('state')}catch(e){}"
-            + "return JSON.stringify({apiUrl:l.getItem('apiUrl')||'',jwt:jw,lang:l.getItem('lang')||'TW',"
+            + "return JSON.stringify({apiUrl:l.getItem('apiUrl')||'',jwt:jw,jwtFp:jf,lang:l.getItem('lang')||'TW',"
             + "s:mi.s||'',uid:String(mi.uid||''),name:String(mi.username||''),covers:cd,failDay:fd,toast:td,toastDay:tday});"
             + "}catch(e){return JSON.stringify({err:String(e)})}})()";
     /** 签到每个进程只尝试一次（onPageFinished 会多次触发）。 */
@@ -165,6 +167,21 @@ final class JMComicCheckIn extends HookGroup {
 
     /** 会话刷新与单次有界重试状态机（纯 Java，供离线单测直接覆盖）。 */
     private final SessionRetryGuard retryGuard = new SessionRetryGuard();
+
+    /** 首轮 daily_chk 成功后若在回读期因换 token 提前交棒，按 (uid, day) 把提示信息转交补签收尾。 */
+    private final AtomicReference<PendingSignNotice> pendingSignNotice = new AtomicReference<>();
+
+    private static final class PendingSignNotice {
+        final String uid;
+        final String day;
+        final String msg;
+
+        PendingSignNotice(String uid, String day, String msg) {
+            this.uid = uid;
+            this.day = day;
+            this.msg = msg;
+        }
+    }
 
     /** 调试弹窗只弹一次。 */
     private volatile boolean debugToastShown = false;
@@ -258,8 +275,8 @@ final class JMComicCheckIn extends HookGroup {
 
     /** 真正干活的线程：网络 + 解密走后台线程池（主线程做网络会直接崩）。 */
     private void runCheckIn(final JSONObject sess, final WebView wv, final boolean isRetry) {
-        if (!retryGuard.onRunStart(isRetry)) {
-            log("checkin: 已有签到任务执行中，跳过重复投递");
+        if (!retryGuard.onRunStart(isRetry, sess.optString("jwtFp", ""))) {
+            log("checkin: 已有签到任务执行中或重试已接管，跳过重复投递");
             return;
         }
         try {
@@ -388,6 +405,9 @@ final class JMComicCheckIn extends HookGroup {
         boolean verified = false;
         for (int attempt = 0; attempt <= VERIFY_RETRIES; attempt++) {
             if (!isRetry && retryGuard.shouldAbortStaleVerify()) {
+                if (justSigned) {
+                    pendingSignNotice.set(new PendingSignNotice(uid, today, signedMsg));
+                }
                 log("checkin: 旧会话回读期间检测到重登完成，提前中止旧回读（不误报失败）");
                 return RunOutcome.ABORTED_FOR_REFRESH;
             }
@@ -401,6 +421,9 @@ final class JMComicCheckIn extends HookGroup {
                     break;
                 }
                 if (!isRetry && retryGuard.shouldAbortStaleVerify()) {
+                    if (justSigned) {
+                        pendingSignNotice.set(new PendingSignNotice(uid, today, signedMsg));
+                    }
                     log("checkin: 旧会话回读期间检测到重登完成，提前中止旧回读（不误报失败）");
                     return RunOutcome.ABORTED_FOR_REFRESH;
                 }
@@ -419,8 +442,17 @@ final class JMComicCheckIn extends HookGroup {
 
         if (verified) {
             log("checkin: VERIFY_OK 已确认今天（" + today + "）签到，进度=" + d3.optString("currentProgress", "?"));
+            boolean clearedQueuedFail = pendingToast.compareAndSet(FAIL_TOAST_TEXT, null);
             if (today.equals(sess.optString("failDay"))) {
                 clearFailDay(wv);
+            }
+            if (clearedQueuedFail || FAIL_TOAST_TEXT.equals(sess.optString("toast"))) {
+                clearPendingToast(wv);
+            }
+            PendingSignNotice carried = pendingSignNotice.getAndSet(null);
+            if (!justSigned && carried != null && uid.equals(carried.uid) && today.equals(carried.day)) {
+                justSigned = true;
+                signedMsg = carried.msg;
             }
             if (justSigned) {
                 // 弹窗文案：服务端返回的原文（如 `Jcoin:10 EXP:10`）本身看不出是什么，加前缀
@@ -432,15 +464,25 @@ final class JMComicCheckIn extends HookGroup {
             return RunOutcome.VERIFIED;
         }
         if (!isRetry && retryGuard.shouldAbortStaleVerify()) {
+            if (justSigned) {
+                pendingSignNotice.set(new PendingSignNotice(uid, today, signedMsg));
+            }
             log("checkin: 首轮旧会话未读到签到且已发生重登，跳过失败弹窗并交由新会话重试");
             return RunOutcome.ABORTED_FOR_REFRESH;
+        }
+        if (!isRetry && retryGuard.hasJwtClearedPendingRefresh()) {
+            if (justSigned) {
+                pendingSignNotice.set(new PendingSignNotice(uid, today, signedMsg));
+            }
+            log("checkin: 首轮旧会话未确认且已检测到清会话，暂不弹失败提示（等待自动重登后补签）");
+            return RunOutcome.FAILED;
         }
         log("checkin: VERIFY_FAIL —— 重试 " + VERIFY_RETRIES + " 次后服务端仍未记录今天签到！回读=" + brief(r3));
         // 失败弹窗一天只弹一次：靠模块自己的 localStorage 键记着（App 不读它）
         if (today.equals(sess.optString("failDay"))) {
             log("checkin: 失败弹窗今天（" + today + "）已弹过，不再重复");
         } else {
-            toast(wv, "自动签到失败：服务端未记录（详见模块日志）");
+            toast(wv, FAIL_TOAST_TEXT);
             markFailDay(wv, today);
         }
         return RunOutcome.FAILED;
@@ -622,19 +664,20 @@ final class JMComicCheckIn extends HookGroup {
     }
 
     /**
-     * 接收 diag 回读到的 jwt 布尔状态：
+     * 接收 diag 回读到的 jwt 布尔状态与脱敏指纹：
      *   - jwt=false：标记启动后曾发生 clearAuth，防止首轮拿旧 token 跑完误报失败；
-     *   - jwt=true：若首轮跳过或曾经历 clearAuth -> 重登，则触发一次新会话重试（单进程有界 1 次）。
+     *   - jwt=true：若首轮跳过、曾经历 clearAuth，或 jwtFp 相对首轮已发生变化（清会话与重登均发生在两次采样之间），
+     *     则触发一次新会话重试（单进程有界 1 次）。
      */
-    void onDiagJwtState(final WebView wv, boolean hasJwt) {
+    void onDiagJwtState(final WebView wv, boolean hasJwt, String jwtFp) {
         if (!hasJwt) {
             if (retryGuard.onJwtCleared()) {
                 logOnce("checkin: 检测到启动期清空旧 jwt，等待自动重登后用新会话补签");
             }
             return;
         }
-        if (retryGuard.consumeImmediateRetryOnJwtReady()) {
-            log("checkin: 按计划重试一次取会话（diag 报 jwt=true，登录已就绪）");
+        if (retryGuard.consumeImmediateRetryOnJwtReady(jwtFp)) {
+            log("checkin: 按计划重试一次取会话（diag 报 jwt=true，新会话已就绪）");
             harvestAndRun(wv, true);
         }
     }
@@ -832,15 +875,22 @@ final class JMComicCheckIn extends HookGroup {
         private boolean retryUsed;
         private boolean jwtClearedAfterStart;
         private boolean refreshedWhileRunning;
+        private String initialJwtFp = "";
 
         synchronized boolean onRunStart(boolean isRetry) {
-            if (running || verifiedOk) {
+            return onRunStart(isRetry, "");
+        }
+
+        synchronized boolean onRunStart(boolean isRetry, String jwtFp) {
+            if (running || verifiedOk || (!isRetry && retryUsed)) {
                 return false;
             }
             if (isRetry) {
                 retryPending = false;
                 refreshedWhileRunning = false;
                 retryUsed = true;
+            } else if (jwtFp != null && !jwtFp.isEmpty()) {
+                initialJwtFp = jwtFp;
             }
             running = true;
             return true;
@@ -865,10 +915,29 @@ final class JMComicCheckIn extends HookGroup {
             return refreshedWhileRunning && !verifiedOk && !retryUsed;
         }
 
-        /** diag 报 jwt=true 时调用：返回 true 表示调用方应立即发起重试；若旧任务仍在跑则置接力标记。 */
+        /** 是否已观测到 clearAuth 清空旧会话且尚未消耗补签额度。 */
+        synchronized boolean hasJwtClearedPendingRefresh() {
+            return jwtClearedAfterStart && !verifiedOk && !retryUsed;
+        }
+
         synchronized boolean consumeImmediateRetryOnJwtReady() {
+            return consumeImmediateRetryOnJwtReady("");
+        }
+
+        /**
+         * diag 报 jwt=true 时调用：返回 true 表示调用方应立即发起重试；若旧任务仍在跑则置接力标记。
+         * 当 sampledJwtFp 非空且与首轮运行记录的 initialJwtFp 不同时，即使两次采样之间漏过 jwt=false，
+         * 也能直接判定发生了重登换会话。
+         */
+        synchronized boolean consumeImmediateRetryOnJwtReady(String sampledJwtFp) {
             if (verifiedOk || retryUsed) {
                 return false;
+            }
+            boolean tokenChanged = sampledJwtFp != null && !sampledJwtFp.isEmpty()
+                    && !initialJwtFp.isEmpty()
+                    && !sampledJwtFp.equals(initialJwtFp);
+            if (tokenChanged) {
+                jwtClearedAfterStart = true;
             }
             if (running) {
                 if (jwtClearedAfterStart || retryPending) {
